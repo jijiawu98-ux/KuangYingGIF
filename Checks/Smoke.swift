@@ -46,6 +46,20 @@ struct Smoke {
             return seconds + (gif?[kCGImagePropertyGIFUnclampedDelayTime as String] as? Double ?? 0)
         }
         precondition(abs(delay - 2) < 0.02)
+        let captioned = directory.appendingPathComponent("加字.gif")
+        let caption = GIFCaption(text: "打球", x: 0.5, y: 0.25, size: 0.25, outline: 0.08)
+        try await GIFWriter.write(clip: clip, range: 3...3.06, fps: 15, maximumWidth: 160,
+                                  caption: caption, to: captioned) { _ in }
+        guard let captionGIF = CGImageSourceCreateWithURL(captioned as CFURL, nil),
+              let captionFrame = CGImageSourceCreateImageAtIndex(captionGIF, 0, nil) else {
+            throw MediaProblem(message: "加字的 GIF 无法读取。")
+        }
+        let whitePixels = (10...34).reduce(0) { count, y in
+            count + (54...106).filter { x in
+                sample(captionFrame, x: x, y: y).prefix(3).allSatisfy { $0 > 230 }
+            }.count
+        }
+        precondition(whitePixels > 30, "中文文字应出现在指定位置")
 
         let crop = VideoCrop(rect: CGRect(x: 0.25, y: 0.5, width: 0.5, height: 0.25))
         let cropped = directory.appendingPathComponent("cropped.gif")
@@ -113,6 +127,7 @@ struct Smoke {
             precondition(compare.terminationStatus == 0, "无损压缩改变了播放画面或时长")
             print("PASS: 标准 \(originalBytes) B，无损 \(losslessBytes) B，有损 \(lossyBytes) B；gifdiff 确认无损版画面与时长一致。")
             try await checkGIFSampling(in: directory, compressor: compressor)
+            try await checkLimitedGIF(clip, crop: crop, in: directory, compressor: compressor)
         }
 
         let original = try Data(contentsOf: gif)
@@ -138,6 +153,47 @@ struct Smoke {
         print("PASS: 12 秒视频、缩放和滚动边界、选段首尾帧、30 帧 / 160×90 / 2.00 秒 GIF、取消后保留原文件且无临时文件。")
 
         try await checkVideoExport(clip, in: directory)
+    }
+
+    private static func checkLimitedGIF(_ clip: Clip, crop: VideoCrop, in directory: URL, compressor: URL) async throws {
+        let range = 0.0...clip.duration
+        let baseline = try await GIFWriter.prepare(
+            clip: clip, range: range, settings: .manual(fps: 15, maximumWidth: 0, compression: .lossless),
+            crop: crop, name: "原画质", compressor: compressor
+        ) { _ in }
+        let limit = baseline.bytes / 2
+        let gif = try await GIFWriter.prepare(
+            clip: clip, range: range, settings: .limited(bytes: limit),
+            crop: crop, name: "大小上限", compressor: compressor
+        ) { _ in }
+        precondition(gif.bytes <= limit && gif.bytes == (try? exportFileSize(gif.url)))
+        guard let preview = CGImageSourceCreateWithURL(gif.url as CFURL, nil),
+              let first = CGImageSourceCreateImageAtIndex(preview, 0, nil) else {
+            throw MediaProblem(message: "限大小导出的 GIF 无法解码")
+        }
+        precondition(first.width == Int(gif.size.width) && first.height == Int(gif.size.height))
+        let totalDelay = (0..<CGImageSourceGetCount(preview)).reduce(0.0) { seconds, index in
+            let props = CGImageSourceCopyPropertiesAtIndex(preview, index, nil) as? [String: Any]
+            let delays = props?[kCGImagePropertyGIFDictionary as String] as? [String: Any]
+            return seconds + (delays?[kCGImagePropertyGIFUnclampedDelayTime as String] as? Double ?? 0)
+        }
+        precondition(abs(totalDelay - clip.duration) < 0.03)
+        let saved = directory.appendingPathComponent("预览另存.gif")
+        try await gif.save(to: saved)
+        let savedData = try Data(contentsOf: saved)
+        let previewData = try Data(contentsOf: gif.url)
+        precondition(savedData == previewData)
+
+        do {
+            _ = try await GIFWriter.prepare(
+                clip: clip, range: 0.0...0.2, settings: .limited(bytes: 1),
+                crop: nil, name: "不可能的上限", compressor: compressor
+            ) { _ in }
+            preconditionFailure("超过文件大小上限仍成功")
+        } catch let error as MediaProblem {
+            precondition(error.message.contains("最低画质仍超过"))
+        }
+        print("PASS: 裁剪 GIF 从 \(baseline.bytes) B 压到 \(gif.bytes) B（上限 \(limit) B），预览与另存逐字节相同。")
     }
 
     private static func checkGIFSampling(in directory: URL, compressor: URL) async throws {
@@ -236,7 +292,7 @@ struct Smoke {
             try await VideoWriter.write(clip: source, range: range, to: source.url) { _ in }
             preconditionFailure("剪辑覆盖了源文件")
         } catch let error as MediaProblem {
-            precondition(error.message.contains("保留原视频"))
+            precondition(error.message.contains("保留原素材"))
         }
         print("PASS: MP4 选段 2 秒并包含音频，竖屏方向和裁剪像素正确，保护原视频。")
     }

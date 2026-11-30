@@ -2,13 +2,15 @@ import Foundation
 
 struct TimelineState {
     let duration: Double
+    private let minimumSelection: Double
     private(set) var lower: Double = 0
     private(set) var upper: Double
     private(set) var origin: Double = 0
     private(set) var span: Double
 
-    init(duration: Double) {
+    init(duration: Double, minimumSelection: Double = 0.02) {
         self.duration = duration
+        self.minimumSelection = min(duration, minimumSelection)
         upper = duration
         span = duration
     }
@@ -20,11 +22,11 @@ struct TimelineState {
     var panLimit: Double { max(0, duration - span) }
 
     mutating func setLower(_ value: Double) {
-        lower = min(max(0, value), upper - min(duration, 0.02))
+        lower = min(max(0, value), upper - minimumSelection)
     }
 
     mutating func setUpper(_ value: Double) {
-        upper = max(min(duration, value), lower + min(duration, 0.02))
+        upper = min(duration, max(value, lower + minimumSelection))
     }
 
     mutating func pan(to value: Double) {

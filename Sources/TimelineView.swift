@@ -6,13 +6,17 @@ struct TimelineView: View {
     let timeline: TimelineState
     @ObservedObject var studio: Studio
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var filmstrip: (clipID: UUID, frames: [CGImage?])?
+    @State private var filmstrip: (request: Thumbnails, frames: [CGImage?])?
     private static let thumbnailCount = 8
 
     private struct Thumbnails: Hashable {
         let clipID: UUID
         let origin: Double
         let span: Double
+    }
+
+    private var thumbnails: Thumbnails {
+        Thumbnails(clipID: clip.id, origin: timeline.origin, span: timeline.span)
     }
 
     var body: some View {
@@ -40,8 +44,8 @@ struct TimelineView: View {
             }
         }
         .animation(reduceMotion ? nil : .smooth(duration: 0.24), value: timeline.span)
-        .task(id: Thumbnails(clipID: clip.id, origin: timeline.origin, span: timeline.span)) {
-            await updateFilmstrip()
+        .task(id: thumbnails) {
+            await updateFilmstrip(thumbnails)
         }
     }
 
@@ -76,7 +80,7 @@ struct TimelineView: View {
         let cursor = xPosition(studio.position, width: width)
         let visibleStart = min(width, max(0, start))
         let visibleEnd = min(width, max(0, end))
-        let frames = filmstrip?.clipID == clip.id ? filmstrip?.frames : nil
+        let frames = filmstrip?.request == thumbnails ? filmstrip?.frames : nil
         let count = Self.thumbnailCount
         let tile = (width - Double(count - 1)) / Double(count)
         return ZStack(alignment: .topLeading) {
@@ -121,7 +125,7 @@ struct TimelineView: View {
         .contentShape(Rectangle())
         .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("strip"))
             .onChanged { event in studio.seek(to: time(event.location.x, width: width)) })
-        .accessibilityLabel("视频时间轴")
+        .accessibilityLabel("时间轴")
         .accessibilityValue(timeLabel(studio.position))
         .accessibilityAdjustableAction { direction in
             studio.seek(to: studio.position + (direction == .increment ? 0.1 : -0.1))
@@ -171,17 +175,17 @@ struct TimelineView: View {
         timeline.origin + min(1, max(0, x / width)) * timeline.span
     }
 
-    private func updateFilmstrip() async {
+    private func updateFilmstrip(_ request: Thumbnails) async {
         do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
         let count = Self.thumbnailCount
-        let generator = clip.imageGenerator(maximumSize: CGSize(width: 180, height: 100), tolerance: 0.2)
+        let readFrame = clip.frameReader(maximumSize: CGSize(width: 180, height: 100), tolerance: 0.2)
         var frames: [CGImage?] = []
         for index in 0..<count {
             guard !Task.isCancelled else { return }
-            let offset = timeline.origin + (Double(index) + 0.5) / Double(count) * timeline.span
-            let image = try? await generator.image(at: clip.time(offset)).image
+            let offset = request.origin + (Double(index) + 0.5) / Double(count) * request.span
+            let image = try? await readFrame(offset)
             frames.append(image)
         }
-        if !Task.isCancelled { filmstrip = (clip.id, frames) }
+        if !Task.isCancelled { filmstrip = (request, frames) }
     }
 }

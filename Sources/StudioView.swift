@@ -31,7 +31,7 @@ struct KuangYingApp: App {
         .defaultSize(width: 990, height: 720)
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("打开视频…", action: studio.openVideo)
+                Button("打开视频或 GIF…", action: studio.openMedia)
                     .keyboardShortcut("o", modifiers: .command)
                     .disabled(studio.activity != .idle)
                 Button("框选截图", action: studio.captureScreenshot)
@@ -43,13 +43,13 @@ struct KuangYingApp: App {
                 Divider()
                 Button("导出 GIF…", action: studio.exportGIF)
                     .keyboardShortcut("e", modifiers: .command)
-                    .disabled(!studio.canEdit)
+                    .disabled(!studio.canExportGIF)
                 Button("导出视频（MP4）…", action: studio.exportVideo)
                     .keyboardShortcut("e", modifiers: [.command, .shift])
-                    .disabled(!studio.canEdit)
+                    .disabled(!studio.canExportVideo)
                 Button("导出 Live Photo…", action: studio.exportLivePhoto)
                     .keyboardShortcut("e", modifiers: [.option, .command])
-                    .disabled(!studio.canEdit)
+                    .disabled(!studio.canExportVideo)
             }
             CommandMenu("时间轴") {
                 Button("放大") { studio.zoom(by: 1.6) }
@@ -64,13 +64,21 @@ struct KuangYingApp: App {
                 Divider()
                 Button("播放或暂停选段", action: studio.togglePlayback)
                     .keyboardShortcut(.space, modifiers: [])
+                    .disabled(!studio.canEdit || studio.editingText)
+                Toggle("循环播放选段", isOn: $studio.loopSelection)
                     .disabled(!studio.canEdit)
+                Button("上一帧") { studio.stepFrame(-1) }
+                    .keyboardShortcut(.leftArrow, modifiers: [])
+                    .disabled(!studio.canEdit || studio.editingText)
+                Button("下一帧") { studio.stepFrame(1) }
+                    .keyboardShortcut(.rightArrow, modifiers: [])
+                    .disabled(!studio.canEdit || studio.editingText)
                 Button("以播放头设置入点") { studio.setLower(studio.position) }
                     .keyboardShortcut("i", modifiers: [])
-                    .disabled(!studio.canEdit)
+                    .disabled(!studio.canEdit || studio.editingText)
                 Button("以播放头设置出点") { studio.setUpper(studio.position) }
                     .keyboardShortcut("o", modifiers: [])
-                    .disabled(!studio.canEdit)
+                    .disabled(!studio.canEdit || studio.editingText)
             }
             CommandMenu("外观") {
                 Picker("应用外观", selection: $appearance) {
@@ -85,11 +93,15 @@ struct KuangYingApp: App {
 }
 
 struct StudioView: View {
+    private enum EditingField { case limit, caption }
+
     @ObservedObject var studio: Studio
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var dropTarget = false
     @State private var isCropping = false
+    @State private var isEditingCaption = false
+    @FocusState private var editingField: EditingField?
 
     private var motion: Animation? { reduceMotion ? nil : .smooth(duration: 0.26) }
 
@@ -106,7 +118,7 @@ struct StudioView: View {
                             .animation(motion, value: dropTarget)
                             .allowsHitTesting(false)
                     }
-                    .dropDestination(for: URL.self) { urls, _ in studio.dropVideo(urls) } isTargeted: {
+                    .dropDestination(for: URL.self) { urls, _ in studio.dropMedia(urls) } isTargeted: {
                         dropTarget = $0
                     }
                     .padding(.horizontal, 18)
@@ -115,7 +127,7 @@ struct StudioView: View {
                         .transition(.opacity.combined(with: .offset(y: 8)))
                 } else {
                     HStack {
-                        Text("MP4、MOV 及 macOS 可播放的视频")
+                        Text("GIF、MP4、MOV 及 macOS 可播放的视频")
                         Spacer()
                         Text("⌘⇧S  截图    ⌘⇧R  录屏").monospacedDigit()
                     }
@@ -130,8 +142,12 @@ struct StudioView: View {
         }
         .animation(motion, value: studio.clip?.id)
         .background(WindowReference { studio.window = $0 })
-        .onChange(of: studio.clip?.id) { isCropping = false }
-        .onExitCommand { isCropping = false }
+        .onChange(of: studio.clip?.id) { endEditing() }
+        .onChange(of: editingField) { studio.editingText = editingField != nil }
+        .onExitCommand { endEditing() }
+        .sheet(item: $studio.previewedGIF) { gif in
+            GIFPreviewSheet(gif: gif, save: { studio.saveGIFPreview(gif) })
+        }
         .alert("框影 GIF", isPresented: Binding(
             get: { studio.problem != nil },
             set: { if !$0 { studio.problem = nil } }
@@ -142,6 +158,12 @@ struct StudioView: View {
         }
     }
 
+    private func endEditing() {
+        isCropping = false
+        isEditingCaption = false
+        editingField = nil
+    }
+
     private var captureBar: some View {
         let background = Color(nsColor: .windowBackgroundColor)
         return VStack(spacing: 0) {
@@ -149,10 +171,10 @@ struct StudioView: View {
             HStack(spacing: 0) {
                 background.frame(width: 18)
                 HStack(spacing: 2) {
-                    Button(action: studio.openVideo) {
-                        Label("打开视频", systemImage: "folder")
+                    Button(action: studio.openMedia) {
+                        Label("打开素材", systemImage: "folder")
                     }
-                    .help("打开视频（⌘O）")
+                    .help("打开视频或 GIF（⌘O）")
                     Button(action: studio.captureScreenshot) {
                         Label("框选截图", systemImage: "viewfinder")
                     }
@@ -188,10 +210,12 @@ struct StudioView: View {
                 }
                 Button {
                     if !isCropping && studio.playing { studio.togglePlayback() }
+                    isEditingCaption = false
+                    editingField = nil
                     isCropping.toggle()
                 } label: {
                     Label {
-                        Text(isCropping ? "完成裁剪" : "裁剪视频画面")
+                        Text(isCropping ? "完成裁剪" : "裁剪画面")
                             .contentTransition(.opacity)
                     } icon: {
                         Image(systemName: isCropping ? "checkmark" : "crop")
@@ -200,7 +224,17 @@ struct StudioView: View {
                 }
                 .animation(motion, value: isCropping)
                 .disabled(!studio.canEdit)
-                .help("在视频预览上框选导出时要保留的画面")
+                .help("框选导出时要保留的画面")
+                Button {
+                    if !isEditingCaption && studio.playing { studio.togglePlayback() }
+                    isCropping = false
+                    isEditingCaption.toggle()
+                    editingField = isEditingCaption ? .caption : nil
+                } label: {
+                    Label(isEditingCaption ? "完成" : "加字", systemImage: isEditingCaption ? "checkmark" : "textformat")
+                }
+                .disabled(!studio.canEdit)
+                .help("给导出的 GIF 加字")
             }
             if let url = studio.recentFile {
                 Button {
@@ -226,8 +260,18 @@ struct StudioView: View {
         ZStack {
             Color(red: 0.052, green: 0.064, blue: 0.078)
             if let clip = studio.clip {
-                VideoPreview(player: studio.player)
-                    .transition(.opacity)
+                if let gif = clip.gif {
+                    GeometryReader { geometry in
+                        let frame = AVMakeRect(aspectRatio: clip.size,
+                                               insideRect: CGRect(origin: .zero, size: geometry.size))
+                        AnimatedGIFPreview(gif: gif, index: gif.index(at: studio.position))
+                            .id(clip.id)
+                            .frame(width: frame.width, height: frame.height)
+                            .position(x: frame.midX, y: frame.midY)
+                    }
+                } else {
+                    VideoPreview(player: studio.player)
+                }
                 if isCropping || studio.crop != nil {
                     GeometryReader { geometry in
                         let frame = AVMakeRect(aspectRatio: clip.size,
@@ -241,13 +285,17 @@ struct StudioView: View {
                     .allowsHitTesting(isCropping && studio.canEdit)
                     .transition(.opacity)
                 }
+                if let caption = studio.activeCaption {
+                    captionOverlay(caption, clip: clip)
+                        .allowsHitTesting(isEditingCaption && studio.canEdit)
+                }
             } else {
                 VStack(spacing: 11) {
                     Image(systemName: "film")
                         .font(.system(size: 31, weight: .light))
                         .foregroundStyle(selectionColor)
                         .accessibilityHidden(true)
-                    Text("拖入视频开始截取 GIF")
+                    Text("拖入视频或 GIF")
                         .font(.system(size: 21, weight: .semibold))
                 }
                 .foregroundStyle(.white)
@@ -255,7 +303,7 @@ struct StudioView: View {
                 .transition(.opacity)
             }
             if studio.activity == .loading {
-                ProgressView("读取视频…")
+                ProgressView("读取素材…")
                     .padding(18)
                     .foregroundStyle(.white)
                     .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 10))
@@ -269,10 +317,11 @@ struct StudioView: View {
                 GeometryReader { geometry in
                     let bounds = CGRect(origin: .zero, size: geometry.size)
                     let video = AVMakeRect(aspectRatio: clip.size, insideRect: bounds)
-                    let glass = CGRect(x: bounds.midX - 96, y: max(bounds.minY, video.maxY - 50),
+                    let centerX = isEditingCaption ? bounds.maxX - 108 : bounds.midX
+                    let glass = CGRect(x: centerX - 96, y: max(bounds.minY, video.maxY - 50),
                                        width: 192, height: 35)
                     ZStack {
-                        if !reduceTransparency {
+                        if !reduceTransparency && clip.gif == nil {
                             VideoGlassBackdrop(player: studio.player, clip: clip, visibleVideo: video,
                                                glassRect: glass, crop: studio.crop)
                         }
@@ -285,6 +334,32 @@ struct StudioView: View {
             }
         }
         .animation(motion, value: isCropping)
+    }
+
+    private func captionOverlay(_ caption: GIFCaption, clip: Clip) -> some View {
+        GeometryReader { geometry in
+            let video = AVMakeRect(aspectRatio: clip.size, insideRect: CGRect(origin: .zero, size: geometry.size))
+            let relative = studio.crop?.rect(in: video.size) ?? CGRect(origin: .zero, size: video.size)
+            let frame = relative.offsetBy(dx: video.minX, dy: video.minY)
+            Canvas { context, size in
+                context.withCGContext { cg in
+                    cg.translateBy(x: 0, y: size.height)
+                    cg.scaleBy(x: 1, y: -1)
+                    caption.layout(in: size)?.draw(in: cg)
+                }
+            }
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 2)
+                .onChanged { drag in
+                    guard frame.width > 0, frame.height > 0 else { return }
+                    studio.caption.x = min(1, max(0, drag.location.x / frame.width))
+                    studio.caption.y = min(1, max(0, drag.location.y / frame.height))
+                    editingField = nil
+                })
+            .frame(width: frame.width, height: frame.height)
+            .position(x: frame.midX, y: frame.midY)
+            .accessibilityHidden(true)
+        }
     }
 
     private func playbackHUD(duration: Double) -> some View {
@@ -323,11 +398,19 @@ struct StudioView: View {
                     .lineLimit(1)
                     .layoutPriority(1)
                 Spacer()
+                Toggle("循环播放选段", systemImage: "repeat", isOn: $studio.loopSelection)
+                    .labelStyle(.iconOnly)
+                    .toggleStyle(.button)
+                    .help("循环播放选段")
+                Divider().frame(height: 14)
                 zoomButtons(timeline: timeline)
             }
             .disabled(!studio.canEdit)
             TimelineView(clip: clip, timeline: timeline, studio: studio)
                 .disabled(!studio.canEdit)
+            if isEditingCaption {
+                captionControls
+            }
             HStack(spacing: 12) {
                 HStack(spacing: 6) {
                     Text("选段").foregroundStyle(.secondary)
@@ -338,57 +421,76 @@ struct StudioView: View {
                 }
                 .font(.callout.monospacedDigit())
                 Spacer()
-                Text("GIF 设置")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Picker("帧率", selection: $studio.fps) {
-                    Text("10 fps").tag(10)
-                    Text("15 fps").tag(15)
-                    Text("24 fps").tag(24)
-                    Text("30 fps").tag(30)
-                }
-                .labelsHidden().frame(width: 82)
-                .pickerStyle(.menu)
-                .accessibilityLabel("GIF 帧率")
-                Picker("宽度", selection: $studio.maximumWidth) {
-                    Text("480 px").tag(480)
-                    Text("720 px").tag(720)
-                    Text("1080 px").tag(1080)
-                    Text("原始宽度").tag(0)
-                }
-                .labelsHidden().frame(width: 98)
-                .pickerStyle(.menu)
-                .accessibilityLabel("GIF 最大宽度")
-                Picker("压缩", selection: $studio.compression) {
-                    ForEach(GIFCompression.allCases, id: \.self) { mode in
+                Picker("GIF 导出方式", selection: $studio.gifSizeMode) {
+                    ForEach(Studio.GIFSizeMode.allCases, id: \.self) { mode in
                         Text(mode.rawValue).tag(mode)
                     }
                 }
-                .labelsHidden().frame(width: 108)
+                .labelsHidden()
                 .pickerStyle(.menu)
-                .accessibilityLabel("GIF 压缩方式")
-                .help(studio.compression.help)
+                .accessibilityLabel("GIF 导出方式")
+                switch studio.gifSizeMode {
+                case .manual:
+                    manualGIFControls(importedGIF: clip.gif != nil)
+                case .weChat:
+                    EmptyView()
+                case .custom:
+                    if studio.gifSettings == nil {
+                        Text("请输入正整数")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                    HStack(spacing: 5) {
+                        TextField("上限", text: $studio.gifLimitKB)
+                            .labelsHidden()
+                            .frame(width: 66)
+                            .multilineTextAlignment(.trailing)
+                            .monospacedDigit()
+                            .accessibilityLabel("GIF 大小上限（KB）")
+                            .focused($editingField, equals: .limit)
+                            .onSubmit { editingField = nil }
+                        Text("KB").foregroundStyle(.secondary)
+                    }
+                }
             }
             .controlSize(.regular)
             .disabled(!studio.canEdit)
             HStack(spacing: 10) {
                 HStack(spacing: 12) {
-                    Text("预计大小")
+                    Text(studio.currentGIF == nil ? "预计大小" : "大小")
                         .foregroundStyle(.secondary)
                         .accessibilityHidden(true)
-                    ExportSizeEstimate(studio: studio, clip: clip, range: timeline.range, crop: studio.crop,
-                                       format: .gif(fps: studio.fps, width: studio.maximumWidth,
-                                                    compression: studio.compression), active: studio.canEdit)
-                    ExportSizeEstimate(studio: studio, clip: clip, range: timeline.range, crop: studio.crop,
-                                       format: .video, active: studio.canEdit)
-                    ExportSizeEstimate(studio: studio, clip: clip, range: timeline.range, crop: studio.crop,
-                                       format: .live(playhead: studio.position), active: studio.canEdit && !studio.playing)
+                    if let gif = studio.currentGIF {
+                        HStack(spacing: 4) {
+                            Text("GIF").foregroundStyle(.secondary)
+                            Text(gifSizeLabel(gif.bytes)).fontWeight(.medium).monospacedDigit()
+                        }
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("GIF 实际大小")
+                        .accessibilityValue(gifSizeLabel(gif.bytes))
+                        .help("GIF 实际大小")
+                    } else if case let .manual(fps, width, compression) = studio.gifSettings {
+                        ExportSizeEstimate(studio: studio, clip: clip, range: timeline.range, crop: studio.crop,
+                                           format: .gif(fps: fps, width: width, compression: compression,
+                                                        caption: studio.activeCaption),
+                                           active: studio.canEdit)
+                    } else {
+                        Text("GIF 待试压")
+                            .foregroundStyle(.secondary)
+                            .help("预览或导出后显示 GIF 的实际大小")
+                    }
+                    if clip.gif == nil {
+                        ExportSizeEstimate(studio: studio, clip: clip, range: timeline.range, crop: studio.crop,
+                                           format: .video, active: studio.canEdit)
+                        ExportSizeEstimate(studio: studio, clip: clip, range: timeline.range, crop: studio.crop,
+                                           format: .live(playhead: studio.position), active: studio.canEdit && !studio.playing)
+                    }
                 }
                 .font(.callout)
                 .lineLimit(1)
                 Spacer()
-                if case .exporting(let format) = studio.activity {
-                    Text("正在导出\(format.rawValue)…")
+                if let message = exportProgressLabel {
+                    Text(message)
                         .font(.callout)
                         .foregroundStyle(.secondary)
                     ProgressView(value: studio.progress)
@@ -397,26 +499,35 @@ struct StudioView: View {
                         .animation(reduceMotion ? nil : .linear(duration: 0.12), value: studio.progress)
                     Button("取消", action: studio.cancelExport)
                 } else {
-                    Button(action: studio.exportVideo) {
-                        Label("导出视频", systemImage: "film")
+                    if clip.gif == nil {
+                        Button(action: studio.exportVideo) {
+                            Label("导出视频", systemImage: "film")
+                        }
+                        .buttonStyle(.bordered)
+                        .buttonBorderShape(.capsule)
+                        .help("导出选段为 MP4（⌘⇧E）")
+                        .disabled(!studio.canEdit)
+                        Button(action: studio.exportLivePhoto) {
+                            Label("导出 Live", systemImage: "livephoto")
+                        }
+                        .buttonStyle(.bordered)
+                        .buttonBorderShape(.capsule)
+                        .help("以播放头选封面，导出最长 3 秒的 Live Photo（⌥⌘E）")
+                        .disabled(!studio.canEdit)
+                    }
+                    Button(action: studio.previewGIF) {
+                        Label("预览 GIF", systemImage: "play.rectangle")
                     }
                     .buttonStyle(.bordered)
                     .buttonBorderShape(.capsule)
-                    .help("导出选段为 MP4（⌘⇧E）")
-                    .disabled(!studio.canEdit)
-                    Button(action: studio.exportLivePhoto) {
-                        Label("导出 Live", systemImage: "livephoto")
-                    }
-                    .buttonStyle(.bordered)
-                    .buttonBorderShape(.capsule)
-                    .help("以播放头选封面，导出最长 3 秒的 Live Photo（⌥⌘E）")
-                    .disabled(!studio.canEdit)
+                    .help("预览实际生成的 GIF，可以直接拖出文件")
+                    .disabled(!studio.canExportGIF)
                     Button(action: studio.exportGIF) {
                         Label("导出 GIF", systemImage: "square.and.arrow.down")
                     }
                     .modifier(ExportButtonStyle())
                     .help("导出选段为 GIF（⌘E）")
-                    .disabled(!studio.canEdit)
+                    .disabled(!studio.canExportGIF)
                 }
             }
             .controlSize(.regular)
@@ -427,16 +538,83 @@ struct StudioView: View {
         .padding(.bottom, 16)
     }
 
+    private var captionControls: some View {
+        HStack(spacing: 10) {
+            TextField("GIF 文字", text: $studio.caption.text)
+                .accessibilityLabel("GIF 文字")
+                .focused($editingField, equals: .caption)
+                .onSubmit { editingField = nil }
+            Text("字号")
+            Slider(value: $studio.caption.size, in: 0.05...0.25, step: 0.01)
+                .frame(width: 86)
+                .accessibilityLabel("文字字号")
+            Text("描边")
+            Slider(value: $studio.caption.outline, in: 0...0.18, step: 0.01)
+                .frame(width: 86)
+                .accessibilityLabel("文字描边")
+            Text("拖动画面里的文字")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .disabled(!studio.canEdit)
+    }
+
+    private func manualGIFControls(importedGIF: Bool) -> some View {
+        Group {
+            Picker("帧率", selection: importedGIF ? $studio.importedGIFFPS : $studio.fps) {
+                if importedGIF { Text("原帧率").tag(0) }
+                Text("10 fps").tag(10)
+                Text("15 fps").tag(15)
+                Text("24 fps").tag(24)
+                Text("30 fps").tag(30)
+            }
+            .labelsHidden().frame(width: 82)
+            .pickerStyle(.menu)
+            .accessibilityLabel("GIF 帧率")
+            Picker("宽度", selection: importedGIF ? $studio.importedGIFWidth : $studio.maximumWidth) {
+                Text("480 px").tag(480)
+                Text("720 px").tag(720)
+                Text("1080 px").tag(1080)
+                Text("原始宽度").tag(0)
+            }
+            .labelsHidden().frame(width: 98)
+            .pickerStyle(.menu)
+            .accessibilityLabel("GIF 最大宽度")
+            Picker("压缩", selection: $studio.compression) {
+                ForEach(GIFCompression.allCases, id: \.self) { mode in
+                    Text(mode.rawValue).tag(mode)
+                }
+            }
+            .labelsHidden().frame(width: 108)
+            .pickerStyle(.menu)
+            .accessibilityLabel("GIF 压缩方式")
+            .help(studio.compression.help)
+        }
+    }
+
+    private var exportProgressLabel: String? {
+        switch studio.activity {
+        case .preparingGIF: "正在生成 GIF…"
+        case .exporting(let format): "正在导出\(format.rawValue)…"
+        default: nil
+        }
+    }
+
     private func outputDimensions(_ clip: Clip) -> String {
         func dimensions(_ size: CGSize) -> String { "\(Int(size.width.rounded())) × \(Int(size.height.rounded()))" }
 
-        let gif = GIFWriter.outputSize(clip: clip, maximumWidth: studio.maximumWidth, crop: studio.crop)
-        let label = "GIF \(dimensions(gif))"
-        guard let crop = studio.crop else { return "\(label) · 原片 \(dimensions(clip.size))" }
-        guard let size = VideoWriter.croppedRegion(crop, in: clip.size)?.size else {
-            return "\(label) · 视频 / Live 选区过小"
+        var gif = studio.currentGIF?.size
+        if gif == nil && studio.gifSizeMode == .manual {
+            gif = GIFWriter.outputSize(clip: clip, maximumWidth: studio.gifMaximumWidth, crop: studio.crop)
         }
-        return "\(label) · 视频 / Live \(dimensions(size))"
+        let other: String
+        if let crop = studio.crop, clip.gif == nil {
+            other = VideoWriter.croppedRegion(crop, in: clip.size).map { "视频 / Live \(dimensions($0.size))" }
+                ?? "视频 / Live 选区过小"
+        } else {
+            other = "原片 \(dimensions(clip.size))"
+        }
+        return gif.map { "GIF \(dimensions($0)) · \(other)" } ?? other
     }
 
     private func zoomButtons(timeline: TimelineState) -> some View {
@@ -656,7 +834,7 @@ private struct VideoCropOverlay: View {
 
 private struct ExportSizeEstimate: View {
     enum Format: Hashable {
-        case gif(fps: Int, width: Int, compression: GIFCompression)
+        case gif(fps: Int, width: Int, compression: GIFCompression, caption: GIFCaption?)
         case video
         case live(playhead: Double)
 
@@ -707,7 +885,8 @@ private struct ExportSizeEstimate: View {
         let updating = active && !current
         let previous = result?.request
         let matchingSelection = previous?.clipID == clip.id && previous?.range == range && previous?.crop == crop
-        let bytes = current || (!active && matchingSelection) ? result?.bytes : nil
+        let frozenLive = if case .live = format { !active && matchingSelection } else { false }
+        let bytes = current || frozenLive ? result?.bytes : nil
         let status = updating ? "估算中…" : "—"
 
         HStack(spacing: 4) {
@@ -745,9 +924,9 @@ private struct ExportSizeEstimate: View {
     private func estimate() async throws -> Int {
         let sharesVideo = range.upperBound - range.lowerBound <= LivePhotoWriter.maximumMotionDuration
         switch format {
-        case .gif(let fps, let width, let compression):
+        case .gif(let fps, let width, let compression, let caption):
             return try await GIFWriter.estimateSize(clip: clip, range: range, fps: fps,
-                                                    maximumWidth: width, compression: compression, crop: crop)
+                                                    maximumWidth: width, compression: compression, crop: crop, caption: caption)
         case .video where sharesVideo:
             return try await studio.shortVideoForEstimate(clip: clip, range: range, crop: crop).bytes
         case .video:

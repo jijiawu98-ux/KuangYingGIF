@@ -13,7 +13,22 @@ final class Studio: ObservableObject {
 
     enum Activity: Equatable {
         case idle, dialog, loading, selecting, starting, recording, finishing
+        case preparingGIF
         case exporting(ExportFormat)
+    }
+
+    enum GIFSizeMode: String, CaseIterable {
+        case manual = "手动设置"
+        case weChat = "微信表情 · 900 KB"
+        case custom = "自定义上限"
+    }
+
+    private struct GIFSelection: Equatable {
+        let clipID: UUID
+        let range: ClosedRange<Double>
+        let crop: VideoCrop?
+        let caption: GIFCaption?
+        let settings: GIFSettings
     }
 
     let player = AVPlayer()
@@ -35,10 +50,22 @@ final class Studio: ObservableObject {
     @Published private(set) var recoveredRecording: URL?
     @Published var fps = 15
     @Published var maximumWidth = 720
+    @Published var importedGIFFPS = 0
+    @Published var importedGIFWidth = 0
     @Published var compression = GIFCompression.lossless
+    @Published var gifSizeMode = GIFSizeMode.manual
+    @Published var gifLimitKB = "900"
+    @Published var caption = GIFCaption()
+    @Published var editingText = false
+    @Published var loopSelection = false
+    @Published var previewedGIF: GIFWriter.Prepared?
+    @Published private var preparedGIF: (selection: GIFSelection, result: GIFWriter.Prepared)?
 
     weak var window: NSWindow?
     private var playbackObserver: Any?
+    private var playbackEndObserver: AnyCancellable?
+    private var trackingSteppedTime = false
+    private var gifPlayback: Task<Void, Never>?
     private var ownedVideo: URL?
     private var exportTask: Task<Void, Never>?
     private var shortVideoEstimate: Task<VideoWriter.Estimate, Error>?
@@ -50,11 +77,40 @@ final class Studio: ObservableObject {
     private var recordingPanel: NSPanel?
     private var captureDeadline: Task<Void, Never>?
 
-    var canEdit: Bool { activity == .idle && clip != nil }
+    var canEdit: Bool { activity == .idle && clip != nil && previewedGIF == nil }
+    var canExportGIF: Bool { canEdit && gifSettings != nil }
+    var canExportVideo: Bool { canEdit && clip?.gif == nil }
+    var activeCaption: GIFCaption? { caption.hasText ? caption : nil }
+    var gifMaximumWidth: Int { clip?.gif == nil ? maximumWidth : importedGIFWidth }
+    var gifSettings: GIFSettings? {
+        switch gifSizeMode {
+        case .manual:
+            return .manual(fps: clip?.gif == nil ? fps : importedGIFFPS, maximumWidth: gifMaximumWidth,
+                           compression: compression)
+        case .weChat:
+            return .limited(bytes: 900_000)
+        case .custom:
+            guard let kilobytes = Int(gifLimitKB.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  kilobytes > 0, kilobytes <= Int.max / 1_000 else { return nil }
+            return .limited(bytes: kilobytes * 1_000)
+        }
+    }
+
+    private var gifSelection: GIFSelection? {
+        guard let clip, let range = timeline?.range, let settings = gifSettings else { return nil }
+        return GIFSelection(clipID: clip.id, range: range, crop: crop, caption: activeCaption, settings: settings)
+    }
+
+    var currentGIF: GIFWriter.Prepared? {
+        guard let preparedGIF, preparedGIF.selection == gifSelection else { return nil }
+        return preparedGIF.result
+    }
+
     var title: String {
         if ownedVideo != nil { return "屏幕录制" }
         return clip?.url.deletingPathExtension().lastPathComponent ?? ""
     }
+    private var gifTitle: String { clip?.gif == nil ? title : title + "-编辑" }
 
     init() {
         player.preventsDisplaySleepDuringVideoPlayback = false
@@ -66,33 +122,34 @@ final class Studio: ObservableObject {
     }
 
     deinit {
+        gifPlayback?.cancel()
         shortVideoEstimate?.cancel()
         if let playbackObserver { player.removeTimeObserver(playbackObserver) }
         if let ownedVideo { try? FileManager.default.removeItem(at: ownedVideo) }
     }
 
-    func openVideo() {
-        guard activity == .idle else { return }
+    func openMedia() {
+        guard activity == .idle, previewedGIF == nil else { return }
         let panel = NSOpenPanel()
-        panel.title = "打开视频"
-        panel.allowedContentTypes = [.movie, .video]
+        panel.title = "打开视频或 GIF"
+        panel.allowedContentTypes = [.movie, .video, .gif]
         panel.canChooseDirectories = false
         activity = .dialog
         if panel.runModal() == .OK, let url = panel.url {
-            importVideo(url)
+            importMedia(url)
         } else {
             activity = .idle
         }
     }
 
     @discardableResult
-    func dropVideo(_ urls: [URL]) -> Bool {
-        guard activity == .idle, let url = urls.first, url.isFileURL else { return false }
-        importVideo(url)
+    func dropMedia(_ urls: [URL]) -> Bool {
+        guard activity == .idle, previewedGIF == nil, let url = urls.first, url.isFileURL else { return false }
+        importMedia(url)
         return true
     }
 
-    private func importVideo(_ url: URL, isRecording: Bool = false) {
+    private func importMedia(_ url: URL, isRecording: Bool = false) {
         activity = .loading
         pause()
         Task {
@@ -100,20 +157,30 @@ final class Studio: ObservableObject {
             do {
                 let newClip = try await Clip.load(url)
                 let previousRecording = ownedVideo
-                let item = AVPlayerItem(url: url)
+                let item = newClip.gif == nil ? AVPlayerItem(url: url) : nil
                 player.replaceCurrentItem(with: item)
+                playbackEndObserver = item.map { item in
+                    NotificationCenter.default.publisher(for: AVPlayerItem.didPlayToEndTimeNotification, object: item)
+                        .receive(on: DispatchQueue.main)
+                        .sink { [weak self, weak item] _ in
+                            guard let self, let item, player.currentItem === item else { return }
+                            playbackEnded()
+                        }
+                }
                 crop = nil
+                caption = GIFCaption()
                 clip = newClip
-                timeline = TimelineState(duration: newClip.duration)
+                timeline = TimelineState(duration: newClip.duration, minimumSelection: newClip.gif == nil ? 0.02 : 0.01)
                 ownedVideo = isRecording ? url : nil
                 recentFile = nil
+                preparedGIF = nil
                 seek(to: 0)
                 if let previousRecording, previousRecording != url {
                     try? FileManager.default.removeItem(at: previousRecording)
                 }
             } catch {
                 let recovery = isRecording && preserveRecording(url) ? "\n原文件已保留，可点「录屏素材」查看。" : ""
-                problem = "打开视频失败。\n\(error.localizedDescription)\(recovery)"
+                problem = "打开素材失败。\n\(error.localizedDescription)\(recovery)"
             }
         }
     }
@@ -122,6 +189,7 @@ final class Studio: ObservableObject {
         guard let clip else { return }
         pause()
         position = min(clip.duration, max(0, value))
+        guard clip.gif == nil else { return }
         let lastFrameTime = max(0, clip.duration - 1 / Double(mediaTimescale))
         player.seek(to: clip.time(min(position, lastFrameTime)), toleranceBefore: .zero, toleranceAfter: .zero)
     }
@@ -154,41 +222,135 @@ final class Studio: ObservableObject {
     func resetZoom() { timeline?.resetZoom() }
     func pan(to value: Double) { timeline?.pan(to: value) }
 
+    func stepFrame(_ direction: Int) {
+        guard canEdit, !editingText, let clip else { return }
+        if let gif = clip.gif {
+            let current = position == clip.duration ? gif.frameStarts.count : gif.index(at: position)
+            let next = min(gif.frameStarts.count - 1, max(0, current + direction))
+            seek(to: gif.frameStarts[next])
+            keepPlayheadVisible()
+            return
+        }
+        guard let item = player.currentItem,
+              direction < 0 ? item.canStepBackward : item.canStepForward else { return }
+        pause()
+        trackingSteppedTime = true
+        item.step(byCount: direction)
+        updatePlayback(item.currentTime())
+    }
+
     func togglePlayback() {
         guard canEdit, let clip, let timeline else { return }
         if playing {
             pause()
             return
         }
-        if !timeline.range.contains(position) || position >= timeline.upper - 0.03 {
+        let endTolerance = clip.gif == nil ? 0.03 : 0
+        if !timeline.range.contains(position) || position >= timeline.upper - endTolerance {
             seek(to: timeline.lower)
         }
-        player.currentItem?.forwardPlaybackEndTime = clip.time(timeline.upper)
         playing = true
+        if clip.gif != nil {
+            playGIF(in: timeline.range)
+            return
+        }
+        trackingSteppedTime = false
+        player.currentItem?.forwardPlaybackEndTime = clip.time(timeline.upper)
         player.play()
     }
 
     private func pause() {
         playing = false
+        trackingSteppedTime = false
+        gifPlayback?.cancel()
+        gifPlayback = nil
         player.pause()
         player.currentItem?.forwardPlaybackEndTime = .invalid
     }
 
+    private func playGIF(in range: ClosedRange<Double>) {
+        var from = position
+        var start = ContinuousClock.now
+        gifPlayback = Task { [weak self] in
+            while !Task.isCancelled, self != nil {
+                let now = ContinuousClock.now
+                let elapsed = (now - start).components
+                let time = from + Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
+                if time >= range.upperBound {
+                    guard self?.loopSelection == true else {
+                        self?.pause()
+                        self?.position = range.upperBound
+                        self?.keepPlayheadVisible()
+                        return
+                    }
+                    let length = range.upperBound - range.lowerBound
+                    from = range.lowerBound + (time - range.upperBound).truncatingRemainder(dividingBy: length)
+                    start = now
+                    self?.position = from
+                } else {
+                    self?.position = time
+                }
+                self?.keepPlayheadVisible()
+                try? await Task.sleep(for: .milliseconds(16))
+            }
+        }
+    }
+
     private func updatePlayback(_ time: CMTime) {
-        guard playing, let clip, let timeline else { return }
-        position = min(clip.duration, max(0, time.seconds - clip.sourceStart))
+        guard playing || trackingSteppedTime, let clip else { return }
+        let seconds = (trackingSteppedTime ? player.currentTime() : time).seconds
+        guard seconds.isFinite else { return }
+        position = min(clip.duration, max(0, seconds - clip.sourceStart))
+        keepPlayheadVisible()
+    }
+
+    private func keepPlayheadVisible() {
+        guard let timeline else { return }
         if timeline.canZoomOut && !(timeline.origin...(timeline.origin + timeline.span)).contains(position) {
             self.timeline?.pan(to: position - timeline.span / 4)
         }
-        if position >= timeline.upper - 0.01 {
+    }
+
+    private func playbackEnded() {
+        guard playing, let clip, let timeline,
+              player.currentTime().seconds >= clip.sourceStart + timeline.upper - 0.03 else { return }
+        if loopSelection {
+            position = timeline.lower
+            player.seek(to: clip.time(timeline.lower), toleranceBefore: .zero, toleranceAfter: .zero)
+            player.play()
+        } else {
             pause()
             position = timeline.upper
         }
+        keepPlayheadVisible()
     }
 
     func exportGIF() { export(.gif) }
     func exportVideo() { export(.video) }
     func exportLivePhoto() { export(.livePhoto) }
+
+    func previewGIF() {
+        guard canExportGIF, let clip, let selection = gifSelection else { return }
+        pause()
+        if let currentGIF {
+            previewedGIF = currentGIF
+            return
+        }
+        runExport(.preparingGIF, failureMessage: "GIF 预览失败。") { update in
+            self.previewedGIF = try await self.prepareGIF(clip: clip, selection: selection, progress: update)
+        }
+    }
+
+    func saveGIFPreview(_ gif: GIFWriter.Prepared) {
+        let source = clip?.url
+        guard activity == .idle, let url = exportDestination(for: .gif, name: gif.url.deletingPathExtension().lastPathComponent)
+        else { return }
+        previewedGIF = nil
+        runExport(.exporting(.gif), failureMessage: "GIF 保存失败。") { _ in
+            try await gif.save(to: url, preserving: source)
+            self.recentFile = url
+        }
+    }
 
     func shortVideoForEstimate(clip: Clip, range: ClosedRange<Double>, crop: VideoCrop?) async throws -> VideoWriter.Estimate {
         try Task.checkCancellation()
@@ -212,8 +374,46 @@ final class Studio: ObservableObject {
 
     private func export(_ format: ExportFormat) {
         guard canEdit, let clip, let range = timeline?.range else { return }
+        guard format == .gif || clip.gif == nil else { return }
         let name = title
         let playhead = position
+        let crop = crop
+        let selection = gifSelection
+        guard format != .gif || selection != nil else { return }
+        guard let url = exportDestination(for: format, name: format == .gif ? gifTitle : name) else { return }
+        recentFile = nil
+        runExport(.exporting(format), failureMessage: "\(format.rawValue) 导出失败。") { update in
+            var result = url
+            switch format {
+            case .gif:
+                guard let selection else { return }
+                let gif = try await self.prepareGIF(clip: clip, selection: selection, progress: update)
+                try await gif.save(to: url, preserving: clip.url)
+            case .video:
+                try await VideoWriter.write(clip: clip, range: range, crop: crop, to: url, progress: update)
+            case .livePhoto:
+                result = try await LivePhotoWriter.write(clip: clip, range: range, playhead: playhead,
+                                                         crop: crop, in: url, name: name, progress: update)
+            }
+            self.recentFile = result
+        }
+    }
+
+    private func prepareGIF(
+        clip: Clip, selection: GIFSelection, progress: @Sendable (Double) async -> Void
+    ) async throws -> GIFWriter.Prepared {
+        try Task.checkCancellation()
+        if let preparedGIF, preparedGIF.selection == selection {
+            return preparedGIF.result
+        }
+        let result = try await GIFWriter.prepare(clip: clip, range: selection.range, settings: selection.settings,
+                                                 crop: selection.crop, name: gifTitle, caption: selection.caption, progress: progress)
+        try Task.checkCancellation()
+        preparedGIF = (selection, result)
+        return result
+    }
+
+    private func exportDestination(for format: ExportFormat, name: String) -> URL? {
         let panel: NSSavePanel
         if format == .livePhoto {
             let picker = NSOpenPanel()
@@ -233,43 +433,31 @@ final class Studio: ObservableObject {
         panel.canCreateDirectories = true
         pause()
         activity = .dialog
-        guard panel.runModal() == .OK, let url = panel.url else {
-            activity = .idle
-            return
-        }
+        defer { activity = .idle }
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
+    private typealias ExportProgress = @Sendable (Double) async -> Void
+
+    private func runExport(
+        _ activity: Activity, failureMessage: String,
+        operation: @escaping @MainActor (@escaping ExportProgress) async throws -> Void
+    ) {
         progress = 0
-        recentFile = nil
-        activity = .exporting(format)
-        let rate = fps
-        let width = maximumWidth
-        let mode = compression
-        let crop = crop
+        self.activity = activity
         exportTask = Task {
             defer {
-                activity = .idle
+                self.activity = .idle
                 exportTask = nil
             }
             do {
-                let update: @Sendable (Double) async -> Void = { [weak self] value in
+                try await operation { [weak self] value in
                     await self?.setProgress(value)
                 }
-                var result = url
-                switch format {
-                case .gif:
-                    try await GIFWriter.write(clip: clip, range: range, fps: rate, maximumWidth: width,
-                                              compression: mode, crop: crop, to: url, progress: update)
-                case .video:
-                    try await VideoWriter.write(clip: clip, range: range, crop: crop, to: url, progress: update)
-                case .livePhoto:
-                    result = try await LivePhotoWriter.write(clip: clip, range: range, playhead: playhead,
-                                                             crop: crop, in: url, name: name, progress: update)
-                }
-                recentFile = result
             } catch is CancellationError {
                 return
             } catch {
-                let message = format == .video ? "视频导出失败。" : "\(format.rawValue) 导出失败。"
-                problem = "\(message)\n\(error.localizedDescription)"
+                problem = "\(failureMessage)\n\(error.localizedDescription)"
             }
         }
     }
@@ -288,7 +476,7 @@ final class Studio: ObservableObject {
     func captureScreenshot() { selectRegion(recording: false) }
 
     private func selectRegion(recording: Bool) {
-        guard activity == .idle else { return }
+        guard activity == .idle, previewedGIF == nil else { return }
         pause()
         activity = .selecting
         window?.orderOut(nil)
@@ -400,7 +588,7 @@ final class Studio: ObservableObject {
                 Task { try? await recording.stop() }
             }
             showWindow()
-            importVideo(recording.url, isRecording: true)
+            importMedia(recording.url, isRecording: true)
         case .outputFailed(let message):
             failCapture(id: id, message: "录制未完成。\n\(message)", awaitingOutput: false)
         case .streamStopped(let message):
@@ -427,6 +615,11 @@ final class Studio: ObservableObject {
                 // The stream can stop before the recording output finishes writing its file.
                 finishingRecordings[id] = interrupted
                 recovery = "\n若系统完成写入，可点「录屏素材」查看。"
+                Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(30))
+                    guard let self, let pending = finishingRecordings.removeValue(forKey: id) else { return }
+                    preserveRecording(pending.url)
+                }
             } else {
                 Task { try? await interrupted.stop() }
                 if fileExists { recovery = "\n已有录屏文件已保留，可点「录屏素材」查看。" }
