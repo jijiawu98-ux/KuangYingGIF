@@ -50,6 +50,8 @@ struct KuangYingApp: App {
                 Button("导出 Live Photo…", action: studio.exportLivePhoto)
                     .keyboardShortcut("e", modifiers: [.option, .command])
                     .disabled(!studio.canExportVideo)
+                Button("将 Live Photo 存入照片", action: studio.saveLiveToPhotos)
+                    .disabled(!studio.canExportVideo)
             }
             CommandMenu("时间轴") {
                 Button("放大") { studio.zoom(by: 1.6) }
@@ -93,7 +95,7 @@ struct KuangYingApp: App {
 }
 
 struct StudioView: View {
-    private enum EditingField { case limit, caption }
+    private enum EditingField: Hashable { case limit, caption, queueName(UUID) }
 
     @ObservedObject var studio: Studio
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -101,6 +103,8 @@ struct StudioView: View {
     @State private var dropTarget = false
     @State private var isCropping = false
     @State private var isEditingCaption = false
+    @State private var showExportQueue = false
+    @State private var queueLiveToPhotos = false
     @FocusState private var editingField: EditingField?
 
     private var motion: Animation? { reduceMotion ? nil : .smooth(duration: 0.26) }
@@ -142,11 +146,16 @@ struct StudioView: View {
         }
         .animation(motion, value: studio.clip?.id)
         .background(WindowReference { studio.window = $0 })
-        .onChange(of: studio.clip?.id) { endEditing() }
+        .onChange(of: studio.clip?.id) {
+            endEditing()
+            showExportQueue = false
+            queueLiveToPhotos = false
+        }
         .onChange(of: editingField) { studio.editingText = editingField != nil }
         .onExitCommand { endEditing() }
         .sheet(item: $studio.previewedGIF) { gif in
-            GIFPreviewSheet(gif: gif, save: { studio.saveGIFPreview(gif) })
+            GIFPreviewSheet(gif: gif, save: { studio.saveGIFPreview(gif) },
+                            saveVideo: studio.clip?.gif == nil ? { studio.exportVideoFromGIFPreview(gif) } : nil)
         }
         .alert("框影 GIF", isPresented: Binding(
             get: { studio.problem != nil },
@@ -244,6 +253,12 @@ struct StudioView: View {
                 }
                 .help(url.lastPathComponent)
                 .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .trailing)))
+            }
+            if let notice = studio.exportNotice {
+                Label(notice, systemImage: "checkmark.circle")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
             if let url = studio.recoveredRecording {
                 Button {
@@ -398,6 +413,10 @@ struct StudioView: View {
                     .lineLimit(1)
                     .layoutPriority(1)
                 Spacer()
+                exportQueueButtons
+                Divider().frame(height: 14)
+                gifPlaybackMenu
+                Divider().frame(height: 14)
                 Toggle("循环播放选段", systemImage: "repeat", isOn: $studio.loopSelection)
                     .labelStyle(.iconOnly)
                     .toggleStyle(.button)
@@ -406,6 +425,9 @@ struct StudioView: View {
                 zoomButtons(timeline: timeline)
             }
             .disabled(!studio.canEdit)
+            if isCropping {
+                cropControls
+            }
             TimelineView(clip: clip, timeline: timeline, studio: studio)
                 .disabled(!studio.canEdit)
             if isEditingCaption {
@@ -429,10 +451,11 @@ struct StudioView: View {
                 .labelsHidden()
                 .pickerStyle(.menu)
                 .accessibilityLabel("GIF 导出方式")
+                .help(studio.gifSizeMode.help)
                 switch studio.gifSizeMode {
                 case .manual:
                     manualGIFControls(importedGIF: clip.gif != nil)
-                case .weChat:
+                case .weChatChat, .weChatSticker:
                     EmptyView()
                 case .custom:
                     if studio.gifSettings == nil {
@@ -472,7 +495,7 @@ struct StudioView: View {
                     } else if case let .manual(fps, width, compression) = studio.gifSettings {
                         ExportSizeEstimate(studio: studio, clip: clip, range: timeline.range, crop: studio.crop,
                                            format: .gif(fps: fps, width: width, compression: compression,
-                                                        caption: studio.activeCaption),
+                                                        caption: studio.activeCaption, playback: studio.gifOutputPlayback),
                                            active: studio.canEdit)
                     } else {
                         Text("GIF 待试压")
@@ -507,26 +530,34 @@ struct StudioView: View {
                         .buttonBorderShape(.capsule)
                         .help("导出选段为 MP4（⌘⇧E）")
                         .disabled(!studio.canEdit)
-                        Button(action: studio.exportLivePhoto) {
+                        Menu {
+                            Button("保存 JPG 和 MOV…", action: studio.exportLivePhoto)
+                            Button("存入照片", action: studio.saveLiveToPhotos)
+                        } label: {
                             Label("导出 Live", systemImage: "livephoto")
+                        } primaryAction: {
+                            studio.exportLivePhoto()
+                        }
+                        .menuStyle(.borderedButton)
+                        .buttonBorderShape(.capsule)
+                        .help("导出最长 3 秒的 Live Photo，也可从菜单存入照片")
+                        .disabled(!studio.canEdit)
+                    }
+                    if !studio.gifSizeMode.isWeChatPreset {
+                        Button(action: studio.previewGIF) {
+                            Label("预览 GIF", systemImage: "play.rectangle")
                         }
                         .buttonStyle(.bordered)
                         .buttonBorderShape(.capsule)
-                        .help("以播放头选封面，导出最长 3 秒的 Live Photo（⌥⌘E）")
-                        .disabled(!studio.canEdit)
+                        .help("预览实际生成的 GIF，可以复制或拖出文件")
+                        .disabled(!studio.canExportGIF)
                     }
-                    Button(action: studio.previewGIF) {
-                        Label("预览 GIF", systemImage: "play.rectangle")
-                    }
-                    .buttonStyle(.bordered)
-                    .buttonBorderShape(.capsule)
-                    .help("预览实际生成的 GIF，可以直接拖出文件")
-                    .disabled(!studio.canExportGIF)
                     Button(action: studio.exportGIF) {
-                        Label("导出 GIF", systemImage: "square.and.arrow.down")
+                        Label(studio.gifSizeMode.isWeChatPreset ? "生成 GIF" : "导出 GIF",
+                              systemImage: "square.and.arrow.down")
                     }
                     .modifier(ExportButtonStyle())
-                    .help("导出选段为 GIF（⌘E）")
+                    .help(studio.gifSizeMode.isWeChatPreset ? "先看 GIF 成品和实际大小，再复制或保存（⌘E）" : "导出选段为 GIF（⌘E）")
                     .disabled(!studio.canExportGIF)
                 }
             }
@@ -536,6 +567,136 @@ struct StudioView: View {
         .padding(.horizontal, 20)
         .padding(.top, 12)
         .padding(.bottom, 16)
+    }
+
+    private var exportQueueButtons: some View {
+        HStack(spacing: 5) {
+            Button(action: studio.queueSelection) {
+                Label("加入队列", systemImage: "plus")
+            }
+            .help("保留当前选段和导出设置，继续挑选下一段")
+            .disabled(!studio.canQueueSelection)
+            Button { showExportQueue.toggle() } label: {
+                Label("待导出 \(studio.queuedExports.count)", systemImage: "list.bullet")
+                    .monospacedDigit()
+            }
+            .help("给片段命名、选择格式并批量导出")
+            .popover(isPresented: $showExportQueue, arrowEdge: .bottom) {
+                exportQueuePanel
+            }
+        }
+        .fixedSize()
+        .controlSize(.small)
+        .buttonStyle(.bordered)
+        .onChange(of: showExportQueue) {
+            if !showExportQueue, case .queueName = editingField { editingField = nil }
+        }
+    }
+
+    private var exportQueuePanel: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("待导出片段").font(.headline)
+            if studio.queuedExports.isEmpty {
+                Text("选好时间范围后，点「加入队列」。")
+                    .foregroundStyle(.secondary)
+            } else {
+                ScrollView {
+                    VStack(spacing: 8) {
+                        ForEach($studio.queuedExports) { $job in
+                            HStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    TextField("片段名称", text: $job.name)
+                                        .textFieldStyle(.roundedBorder)
+                                        .focused($editingField, equals: .queueName(job.id))
+                                    Text("\(timeLabel(job.range.lowerBound)) – \(timeLabel(job.range.upperBound))")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Picker("导出格式", selection: $job.format) {
+                                    ForEach(job.formats, id: \.self) { format in
+                                        Text(format.label).tag(format)
+                                    }
+                                }
+                                .labelsHidden()
+                                .pickerStyle(.menu)
+                                .frame(width: 112)
+                                Button {
+                                    let id = job.id
+                                    if editingField == .queueName(id) { editingField = nil }
+                                    studio.queuedExports.removeAll { $0.id == id }
+                                } label: {
+                                    Image(systemName: "minus.circle").foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("移除\(job.name)")
+                                .help("从队列移除此片段")
+                            }
+                        }
+                    }
+                    .padding(.trailing, 2)
+                }
+                .frame(height: min(264, CGFloat(studio.queuedExports.count) * 50 - 2))
+                HStack {
+                    if studio.queuedExports.contains(where: { $0.format == .livePhoto }) {
+                        Toggle("实况存入照片", isOn: $queueLiveToPhotos)
+                            .help("将队列里的 Live Photo 添加到「照片」")
+                    }
+                    Spacer()
+                    Button(queueLiveToPhotos && studio.queuedExports.allSatisfy({ $0.format == .livePhoto })
+                           ? "全部存入照片" : "全部导出…") {
+                        let toPhotos = queueLiveToPhotos
+                        showExportQueue = false
+                        studio.exportQueued(liveToPhotos: toPhotos)
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+        }
+        .frame(width: 422)
+        .padding(16)
+        .controlSize(.regular)
+    }
+
+    private var gifPlaybackMenu: some View {
+        Menu {
+            Picker("播放顺序", selection: $studio.gifOutputPlayback.direction) {
+                ForEach(GIFPlayback.Direction.allCases, id: \.self) { direction in
+                    Text(direction.rawValue).tag(direction)
+                }
+            }
+            Divider()
+            Picker("播放速度", selection: $studio.gifOutputPlayback.speed) {
+                ForEach(GIFPlayback.Speed.allCases, id: \.self) { speed in
+                    Text(speed.label).tag(speed)
+                }
+            }
+        } label: {
+            let playback = studio.gifOutputPlayback
+            Label("GIF \(playback.speed.label) · \(playback.direction.rawValue)", systemImage: "speedometer")
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("调整导出 GIF 的播放顺序和速度")
+    }
+
+    private var cropControls: some View {
+        HStack(spacing: 8) {
+            Text("裁剪比例").foregroundStyle(.secondary)
+            Picker("裁剪比例", selection: Binding(
+                get: { studio.crop?.ratio ?? .free }, set: studio.setCropRatio
+            )) {
+                ForEach(CropRatio.allCases, id: \.self) { ratio in
+                    Text(ratio.rawValue).tag(ratio)
+                        .disabled(!studio.supportsCropRatio(ratio))
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .fixedSize()
+            Spacer()
+        }
+        .font(.callout)
+        .disabled(!studio.canEdit)
     }
 
     private var captionControls: some View {
@@ -595,6 +756,8 @@ struct StudioView: View {
     private var exportProgressLabel: String? {
         switch studio.activity {
         case .preparingGIF: "正在生成 GIF…"
+        case .savingToPhotos: "正在存入照片…"
+        case .exportingQueue: "正在批量导出…"
         case .exporting(let format): "正在导出\(format.rawValue)…"
         default: nil
         }
@@ -783,6 +946,7 @@ private struct VideoCropOverlay: View {
         GeometryReader { geometry in
             let bounds = CGRect(origin: .zero, size: geometry.size)
             let existing = crop?.rect(in: geometry.size)
+            let ratio = crop?.ratio ?? .free
             let selection = drag ?? existing
             ZStack(alignment: .top) {
                 Canvas { context, _ in
@@ -802,7 +966,7 @@ private struct VideoCropOverlay: View {
                     }
                 }
                 if editing {
-                    Text(crop == nil ? "拖动框选要保留的视频画面" : "拖动框内移动  ·  拖动四角调整大小")
+                    Text(crop == nil ? "拖动框选要保留的画面" : "拖动框内移动  ·  拖动四角调整大小")
                         .font(.callout.weight(.semibold))
                         .padding(.horizontal, 11)
                         .padding(.vertical, 7)
@@ -819,13 +983,14 @@ private struct VideoCropOverlay: View {
             .gesture(DragGesture(minimumDistance: 3)
                 .updating($drag) { event, current, _ in
                     current = VideoCropDrag.selection(from: event.startLocation, to: event.location,
-                                                      existing: existing, in: bounds)
+                                                      existing: existing, in: bounds, aspect: ratio.aspect)
                 }
                 .onEnded { event in
                     guard let rect = VideoCropDrag.selection(from: event.startLocation, to: event.location,
-                                                            existing: existing, in: bounds) else { return }
+                                                            existing: existing, in: bounds, aspect: ratio.aspect) else { return }
                     commit(VideoCrop(rect: CGRect(x: rect.minX / bounds.width, y: rect.minY / bounds.height,
-                                                  width: rect.width / bounds.width, height: rect.height / bounds.height)))
+                                                  width: rect.width / bounds.width, height: rect.height / bounds.height),
+                                     ratio: ratio))
                 })
             .accessibilityLabel("视频画面裁剪")
         }
@@ -834,7 +999,7 @@ private struct VideoCropOverlay: View {
 
 private struct ExportSizeEstimate: View {
     enum Format: Hashable {
-        case gif(fps: Int, width: Int, compression: GIFCompression, caption: GIFCaption?)
+        case gif(fps: Int, width: Int, compression: GIFCompression, caption: GIFCaption?, playback: GIFPlayback)
         case video
         case live(playhead: Double)
 
@@ -924,9 +1089,10 @@ private struct ExportSizeEstimate: View {
     private func estimate() async throws -> Int {
         let sharesVideo = range.upperBound - range.lowerBound <= LivePhotoWriter.maximumMotionDuration
         switch format {
-        case .gif(let fps, let width, let compression, let caption):
+        case .gif(let fps, let width, let compression, let caption, let playback):
             return try await GIFWriter.estimateSize(clip: clip, range: range, fps: fps,
-                                                    maximumWidth: width, compression: compression, crop: crop, caption: caption)
+                                                    maximumWidth: width, compression: compression, crop: crop,
+                                                    caption: caption, playback: playback)
         case .video where sharesVideo:
             return try await studio.shortVideoForEstimate(clip: clip, range: range, crop: crop).bytes
         case .video:

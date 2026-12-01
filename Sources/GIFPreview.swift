@@ -1,9 +1,23 @@
 import AppKit
 import AVFoundation
 import SwiftUI
+import UniformTypeIdentifiers
 
 func gifSizeLabel(_ bytes: Int) -> String {
     ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .decimal)
+}
+
+@MainActor
+func copyGIF(_ url: URL, to pasteboard: NSPasteboard = .general) throws {
+    let data = try Data(contentsOf: url, options: .mappedIfSafe)
+    let item = NSPasteboardItem()
+    guard item.setData(data, forType: NSPasteboard.PasteboardType(UTType.gif.identifier)) else {
+        throw MediaProblem(message: "无法复制 GIF 数据。")
+    }
+    pasteboard.clearContents()
+    guard pasteboard.writeObjects([item]) else {
+        throw MediaProblem(message: "无法写入剪贴板。")
+    }
 }
 
 struct AnimatedGIFPreview: View {
@@ -58,16 +72,20 @@ private struct Checkerboard: View {
 struct GIFPreviewSheet: View {
     let gif: GIFWriter.Prepared
     let save: () -> Void
+    let saveVideo: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
+    @State private var copied = false
+    @State private var copyError = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("GIF 预览").font(.headline)
+                Text("成品预览").font(.headline)
                 Spacer()
                 Text("\(Int(gif.size.width)) × \(Int(gif.size.height)) · \(gifSizeLabel(gif.bytes))")
                     .font(.callout.monospacedDigit())
                     .foregroundStyle(.secondary)
+                    .accessibilityLabel("实际尺寸 \(Int(gif.size.width)) × \(Int(gif.size.height))，实际大小 \(gifSizeLabel(gif.bytes))")
             }
             DraggableGIF(gif: gif)
                 .frame(width: 510, height: min(350, max(145, 510 * gif.size.height / gif.size.width)))
@@ -75,9 +93,22 @@ struct GIFPreviewSheet: View {
                 .clipShape(RoundedRectangle(cornerRadius: 12))
                 .help("拖动预览可把 GIF 文件放到其他窗口")
             HStack {
-                Label("拖动预览可分享 GIF", systemImage: "hand.draw")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                Button {
+                    do {
+                        try copyGIF(gif.url)
+                        copied = true
+                    } catch {
+                        copied = false
+                        copyError = true
+                    }
+                } label: {
+                    Label(copied ? "已复制 GIF" : "复制 GIF", systemImage: copied ? "checkmark" : "doc.on.doc")
+                }
+                .keyboardShortcut("c", modifiers: .command)
+                if let saveVideo {
+                    Button("导出同段 MP4…", action: saveVideo)
+                        .help("从原视频导出同一选段和裁剪区域，保留音轨")
+                }
                 Spacer()
                 Button("关闭") { dismiss() }
                     .keyboardShortcut(.cancelAction)
@@ -86,6 +117,11 @@ struct GIFPreviewSheet: View {
             }
         }
         .padding(20)
+        .alert("复制 GIF 失败", isPresented: $copyError) {
+            Button("确定", role: .cancel) {}
+        } message: {
+            Text("可以先保存 GIF，再拖入要使用的窗口。")
+        }
     }
 }
 

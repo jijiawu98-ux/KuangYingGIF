@@ -81,9 +81,33 @@ enum GIFCompression: String, CaseIterable, Sendable {
     }
 }
 
+enum GIFCanvas: Equatable, Sendable {
+    case source, sticker
+}
+
 enum GIFSettings: Equatable, Sendable {
     case manual(fps: Int, maximumWidth: Int, compression: GIFCompression)
-    case limited(bytes: Int)
+    case limited(bytes: Int, canvas: GIFCanvas = .source)
+}
+
+struct GIFPlayback: Hashable, Sendable {
+    enum Direction: String, CaseIterable, Sendable {
+        case forward = "正放"
+        case reverse = "倒放"
+        case bounce = "往返"
+    }
+
+    enum Speed: Double, CaseIterable, Sendable {
+        case half = 0.5
+        case normal = 1
+        case faster = 1.5
+        case double = 2
+
+        var label: String { "\(rawValue.formatted())×" }
+    }
+
+    var direction: Direction = .forward
+    var speed: Speed = .normal
 }
 
 struct VideoCrop: Hashable, Sendable {
@@ -91,12 +115,14 @@ struct VideoCrop: Hashable, Sendable {
     let top: Double
     let right: Double
     let bottom: Double
+    let ratio: CropRatio
 
-    init(rect: CGRect) {
+    init(rect: CGRect, ratio: CropRatio = .free) {
         left = max(0, rect.minX)
         top = max(0, rect.minY)
         right = min(1, rect.maxX)
         bottom = min(1, rect.maxY)
+        self.ratio = ratio
     }
 
     func rect(in size: CGSize) -> CGRect {
@@ -104,21 +130,57 @@ struct VideoCrop: Hashable, Sendable {
                width: (right - left) * size.width, height: (bottom - top) * size.height)
     }
 
-    func pixelRect(in size: CGSize) -> CGRect {
-        rect(in: size).integral.intersection(CGRect(origin: .zero, size: size))
+    func pixelRect(in size: CGSize, alignment: Int = 1) -> CGRect {
+        let bounds = CGRect(origin: .zero, size: size)
+        let area = rect(in: size)
+        guard ratio != .free else { return area.integral.intersection(bounds) }
+        guard let fitted = ratio.pixelSize(fitting: area.intersection(bounds).size, alignment: alignment) else {
+            return .null
+        }
+        let x = min((size.width - fitted.width).rounded(.down), max(0, (area.midX - fitted.width / 2).rounded()))
+        let y = min((size.height - fitted.height).rounded(.down), max(0, (area.midY - fitted.height / 2).rounded()))
+        return CGRect(origin: CGPoint(x: x, y: y), size: fitted)
     }
 }
 
 enum GIFWriter {
     private struct Timing {
         let range: ClosedRange<Double>
-        let count: Int
+        let sourceCount: Int
         let gifOffsets: [Double]?
+        let playback: GIFPlayback
 
-        func time(_ index: Int) -> Double {
-            if index == count { return range.upperBound }
+        var count: Int {
+            sourceCount + (playback.direction == .bounce ? max(0, sourceCount - 2) : 0)
+        }
+
+        private func sourceTime(_ index: Int) -> Double {
+            if index == sourceCount { return range.upperBound }
             return gifOffsets?[index]
-                ?? (range.lowerBound + (range.upperBound - range.lowerBound) * Double(index) / Double(count))
+                ?? (range.lowerBound + (range.upperBound - range.lowerBound) * Double(index) / Double(sourceCount))
+        }
+
+        func sample(_ index: Int) -> (time: Double, ticks: Int) {
+            let sourceIndex: Int
+            let elapsed: Double
+            let duration = range.upperBound - range.lowerBound
+            if playback.direction == .reverse {
+                sourceIndex = sourceCount - 1 - index
+                elapsed = range.upperBound - sourceTime(sourceIndex + 1)
+            } else if index >= sourceCount {
+                sourceIndex = sourceCount - 2 - (index - sourceCount)
+                elapsed = duration + sourceTime(sourceCount - 1) - sourceTime(sourceIndex + 1)
+            } else {
+                sourceIndex = index
+                elapsed = sourceTime(sourceIndex) - range.lowerBound
+            }
+            let time = sourceTime(sourceIndex)
+            let delay = sourceTime(sourceIndex + 1) - time
+            let tickRate = 100 / playback.speed.rawValue
+            // Round cumulative centiseconds to keep the loop in sync. Allow for floating-point error at a half tick.
+            func roundedTicks(_ offset: Double) -> Double { (offset * tickRate + 0.000_001).rounded() }
+            let ticks = Int(roundedTicks(elapsed + delay) - roundedTicks(elapsed))
+            return (time, max(gifOffsets == nil ? 2 : 1, ticks))
         }
     }
 
@@ -138,6 +200,15 @@ enum GIFWriter {
             Quality(edge: 144, fps: 6, colors: 32)
         ]
 
+        static let stickerSteps = [
+            Quality(edge: 240, fps: 15, colors: 256),
+            Quality(edge: 240, fps: 12, colors: 128),
+            Quality(edge: 240, fps: 10, colors: 96),
+            Quality(edge: 240, fps: 8, colors: 64),
+            Quality(edge: 240, fps: 6, colors: 48),
+            Quality(edge: 240, fps: 5, colors: 32)
+        ]
+
         func between(_ higher: Quality, fraction: Double) -> Quality {
             func blend(_ lower: Int, _ upper: Int) -> Int {
                 lower + Int((Double(upper - lower) * fraction).rounded())
@@ -146,10 +217,12 @@ enum GIFWriter {
                            colors: blend(colors, higher.colors))
         }
 
-        func size(for source: CGSize) -> CGSize {
+        func size(for source: CGSize, ratio: CropRatio, canvas: GIFCanvas) -> CGSize {
+            if canvas == .sticker { return CGSize(width: edge, height: edge) }
             let scale = min(1, Double(edge) / max(source.width, source.height))
-            return CGSize(width: max(1, (source.width * scale).rounded()),
-                          height: max(1, (source.height * scale).rounded()))
+            let scaled = CGSize(width: source.width * scale, height: source.height * scale)
+            return ratio.pixelSize(fitting: scaled)
+                ?? CGSize(width: max(1, scaled.width.rounded()), height: max(1, scaled.height.rounded()))
         }
     }
 
@@ -178,7 +251,7 @@ enum GIFWriter {
 
     static func prepare(
         clip: Clip, range: ClosedRange<Double>, settings: GIFSettings, crop: VideoCrop?, name: String,
-        caption: GIFCaption? = nil,
+        caption: GIFCaption? = nil, playback: GIFPlayback = GIFPlayback(),
         compressor: URL? = Bundle.main.url(forAuxiliaryExecutable: "gifsicle"),
         progress: @Sendable (Double) async -> Void
     ) async throws -> Prepared {
@@ -194,9 +267,11 @@ enum GIFWriter {
         case .manual(let fps, let width, let compression):
             size = outputSize(clip: clip, maximumWidth: width, crop: crop)
             try await write(clip: clip, range: range, fps: fps, maximumWidth: width, compression: compression,
-                            crop: crop, caption: caption, to: output, compressor: compressor, progress: progress)
-        case .limited(let bytes):
-            size = try await fit(clip: clip, range: range, crop: crop, caption: caption, limit: bytes,
+                            crop: crop, caption: caption, playback: playback, to: output,
+                            compressor: compressor, progress: progress)
+        case .limited(let bytes, let canvas):
+            size = try await fit(clip: clip, range: range, crop: crop, caption: caption, playback: playback,
+                                 limit: bytes, canvas: canvas,
                                  to: output, compressor: compressor, progress: progress)
         }
         let bytes = try exportFileSize(output)
@@ -207,18 +282,23 @@ enum GIFWriter {
     }
 
     private static func fit(
-        clip: Clip, range: ClosedRange<Double>, crop: VideoCrop?, caption: GIFCaption?, limit: Int, to output: URL,
-        compressor: URL?, progress: @Sendable (Double) async -> Void
+        clip: Clip, range: ClosedRange<Double>, crop: VideoCrop?, caption: GIFCaption?, playback: GIFPlayback,
+        limit: Int, canvas: GIFCanvas, to output: URL, compressor: URL?, progress: @Sendable (Double) async -> Void
     ) async throws -> CGSize {
         guard limit > 0 else { throw MediaProblem(message: "请输入大于 0 的 GIF 大小上限。") }
-        let qualities = Quality.steps
+        let qualities = canvas == .sticker ? Quality.stickerSteps : Quality.steps
         let source = outputSize(clip: clip, maximumWidth: 0, crop: crop)
-        let sizes = qualities.map { $0.size(for: source) }
+        let ratio = crop?.ratio ?? .free
+        let sizes = qualities.map { $0.size(for: source, ratio: ratio, canvas: canvas) }
         var start = 0
         var completed = 0.0
-        if range.upperBound - range.lowerBound > 3 {
+        let originalTiming = try frameTiming(clip: clip, range: range, fps: qualities[0].fps, playback: playback)
+        let area = imageArea(clip: clip, crop: crop, size: sizes[0], canvas: canvas)
+        let decoded = decodingSize(clip: clip, output: area.size, crop: crop)
+        if originalTiming.count > fullEstimateLimit(decoded: decoded) {
             let estimate = try await estimateSize(clip: clip, range: range, fps: qualities[0].fps, size: sizes[0],
-                                                  compression: .lossless, crop: crop, caption: caption, compressor: compressor)
+                                                  compression: .lossless, crop: crop, caption: caption,
+                                                  playback: playback, canvas: canvas, compressor: compressor)
             let pixelsPerSecond = sizes[0].width * sizes[0].height * Double(qualities[0].fps)
             let likelyFit = qualities.indices.first { index in
                 let pixels = sizes[index].width * sizes[index].height * Double(qualities[index].fps)
@@ -237,10 +317,11 @@ enum GIFWriter {
         defer { try? FileManager.default.removeItem(at: candidate) }
 
         func attempt(_ quality: Quality, number: Int) async throws -> Int {
-            let timing = try frameTiming(clip: clip, range: range, fps: quality.fps)
+            let timing = try frameTiming(clip: clip, range: range, fps: quality.fps, playback: playback)
             let offset = base + Double(number) * slice
-            try await encode(clip: clip, timing: timing, frames: 0..<timing.count, size: quality.size(for: source),
-                             crop: crop, caption: caption, compression: quality.colors == 256 ? .lossless : .lossy,
+            try await encode(clip: clip, timing: timing, frames: 0..<timing.count,
+                             size: quality.size(for: source, ratio: ratio, canvas: canvas),
+                             crop: crop, caption: caption, canvas: canvas, compression: quality.colors == 256 ? .lossless : .lossy,
                              colors: quality.colors, to: candidate, compressor: compressor) { fraction in
                 await progress(offset + fraction * slice)
             }
@@ -277,7 +358,7 @@ enum GIFWriter {
                 // An optional quality trial can fail after a valid file has already been prepared.
                 try Task.checkCancellation()
             }
-            return best.size(for: source)
+            return best.size(for: source, ratio: ratio, canvas: canvas)
         }
         let formatted = ByteCountFormatter.string(fromByteCount: Int64(limit), countStyle: .decimal)
         throw MediaProblem(message: "最低画质仍超过 \(formatted)。缩短选段或裁小画面后再试。")
@@ -285,12 +366,13 @@ enum GIFWriter {
 
     static func write(
         clip: Clip, range: ClosedRange<Double>, fps: Int, maximumWidth: Int,
-        compression: GIFCompression = .standard, crop: VideoCrop? = nil, caption: GIFCaption? = nil, to output: URL,
+        compression: GIFCompression = .standard, crop: VideoCrop? = nil, caption: GIFCaption? = nil,
+        playback: GIFPlayback = GIFPlayback(), to output: URL,
         compressor: URL? = Bundle.main.url(forAuxiliaryExecutable: "gifsicle"),
         progress: @Sendable (Double) async -> Void
     ) async throws {
         try protectOriginal(clip.url, from: output)
-        let timing = try frameTiming(clip: clip, range: range, fps: fps)
+        let timing = try frameTiming(clip: clip, range: range, fps: fps, playback: playback)
         let size = outputSize(clip: clip, maximumWidth: maximumWidth, crop: crop)
         try await encode(clip: clip, timing: timing, frames: 0..<timing.count,
                          size: size, crop: crop, caption: caption, compression: compression, to: output, compressor: compressor,
@@ -299,35 +381,48 @@ enum GIFWriter {
 
     static func estimateSize(
         clip: Clip, range: ClosedRange<Double>, fps: Int, maximumWidth: Int,
-        compression: GIFCompression, crop: VideoCrop? = nil, caption: GIFCaption? = nil,
+        compression: GIFCompression, crop: VideoCrop? = nil, caption: GIFCaption? = nil, playback: GIFPlayback = GIFPlayback(),
         compressor: URL? = Bundle.main.url(forAuxiliaryExecutable: "gifsicle")
     ) async throws -> Int {
         let size = outputSize(clip: clip, maximumWidth: maximumWidth, crop: crop)
         return try await estimateSize(clip: clip, range: range, fps: fps, size: size, compression: compression,
-                                      crop: crop, caption: caption, compressor: compressor)
+                                      crop: crop, caption: caption, playback: playback, compressor: compressor)
     }
 
     private static func estimateSize(
         clip: Clip, range: ClosedRange<Double>, fps: Int, size: CGSize, compression: GIFCompression,
-        crop: VideoCrop?, caption: GIFCaption?, compressor: URL?
+        crop: VideoCrop?, caption: GIFCaption?, playback: GIFPlayback, canvas: GIFCanvas = .source, compressor: URL?
     ) async throws -> Int {
-        let timing = try frameTiming(clip: clip, range: range, fps: fps)
+        let timing = try frameTiming(clip: clip, range: range, fps: fps, playback: playback)
         let count = timing.count
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent("KuangYing-estimate-\(UUID().uuidString).gif")
         defer { try? FileManager.default.removeItem(at: temp) }
 
         func measure(_ frames: some Collection<Int>) async throws -> Int {
             try await encode(clip: clip, timing: timing, frames: frames,
-                             size: size, crop: crop, caption: caption, compression: compression, to: temp,
+                             size: size, crop: crop, caption: caption, canvas: canvas, compression: compression, to: temp,
                              compressor: compressor) { _ in }
             return try exportFileSize(temp)
         }
 
-        let decoded = decodingSize(clip: clip, output: size, crop: crop)
-        let framesPerSample = min(10, max(2, Int(36_000_000 / (decoded.width * decoded.height * 3))))
-        let starts = [0, (count - framesPerSample) / 2, count - framesPerSample]
-        let sampleCount = starts.count * framesPerSample
-        guard count > sampleCount else { return try await measure(0..<count) }
+        let area = imageArea(clip: clip, crop: crop, size: size, canvas: canvas)
+        let decoded = decodingSize(clip: clip, output: area.size, crop: crop)
+        guard count > fullEstimateLimit(decoded: decoded) else { return try await measure(0..<count) }
+
+        let windows = 7
+        let framesPerSample = min(6, max(2, fullEstimateLimit(decoded: decoded) / windows))
+        guard count > windows * framesPerSample else { return try await measure(0..<count) }
+        let lastStart = count - framesPerSample
+        var starts = (0..<windows).map { index in
+            Int((Double(lastStart) * Double(index) / Double(windows - 1)).rounded())
+        }
+        if let hot = try await mostChangedFrame(clip: clip, timing: timing, crop: crop) {
+            let start = min(lastStart, max(0, hot - framesPerSample / 2))
+            if !starts.contains(where: { abs($0 - start) < framesPerSample }) {
+                starts.append(start)
+                starts.sort()
+            }
+        }
 
         // Only extrapolate consecutive changes. Encode the sample starts together to count their transitions once.
         var changeBytes = 0
@@ -337,7 +432,7 @@ enum GIFWriter {
             changeBytes += max(0, bytes - firstFrame)
         }
         let startingBytes = try await measure(starts)
-        let averageChange = Double(changeBytes) / Double(sampleCount - starts.count)
+        let averageChange = Double(changeBytes) / Double(starts.count * (framesPerSample - 1))
         let estimated = (Double(startingBytes) + averageChange * Double(count - starts.count)).rounded()
         guard let bytes = Int(exactly: estimated) else {
             throw MediaProblem(message: "预计文件过大，无法显示大小。")
@@ -345,41 +440,95 @@ enum GIFWriter {
         return bytes
     }
 
-    private static func frameTiming(clip: Clip, range: ClosedRange<Double>, fps: Int) throws -> Timing {
+    private static func fullEstimateLimit(decoded: CGSize) -> Int {
+        let pixels = max(1, decoded.width * decoded.height)
+        return Int(min(240, max(4, 16_000_000 / pixels)))
+    }
+
+    private static func mostChangedFrame(clip: Clip, timing: Timing, crop: VideoCrop?) async throws -> Int? {
+        let read = clip.frameReader(maximumSize: CGSize(width: 96, height: 96))
+        let probeCount = 24
+        var bestScore = 0
+        var strongest: Int?
+        for probe in 0...probeCount {
+            try Task.checkCancellation()
+            let index = Int(Double(timing.count - 2) * Double(probe) / Double(probeCount))
+            guard let first = try? await read(timing.sample(index).time),
+                  let second = try? await read(timing.sample(index + 1).time),
+                  let before = motionSample(first, crop: crop), let after = motionSample(second, crop: crop)
+            else { continue }
+            let score = zip(before, after).reduce(0) { $0 + abs(Int($1.0) - Int($1.1)) }
+            if score > bestScore {
+                bestScore = score
+                strongest = index
+            }
+        }
+        try Task.checkCancellation()
+        return strongest
+    }
+
+    private static func motionSample(_ image: CGImage, crop: VideoCrop?) -> [UInt8]? {
+        let side = 20
+        let frame: CGImage
+        if let crop {
+            let size = CGSize(width: image.width, height: image.height)
+            let region = crop.rect(in: size).integral.intersection(CGRect(origin: .zero, size: size))
+            guard let cropped = image.cropping(to: region) else { return nil }
+            frame = cropped
+        } else {
+            frame = image
+        }
+        var bytes = [UInt8](repeating: 0, count: side * side)
+        let drew = bytes.withUnsafeMutableBytes { buffer in
+            guard let context = CGContext(data: buffer.baseAddress, width: side, height: side, bitsPerComponent: 8,
+                                          bytesPerRow: side, space: CGColorSpaceCreateDeviceGray(),
+                                          bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+            context.draw(frame, in: CGRect(x: 0, y: 0, width: side, height: side))
+            return true
+        }
+        return drew ? bytes : nil
+    }
+
+    private static func frameTiming(
+        clip: Clip, range: ClosedRange<Double>, fps: Int, playback: GIFPlayback
+    ) throws -> Timing {
         let duration = range.upperBound - range.lowerBound
-        guard duration.isFinite, duration > 0, fps >= 0,
+        let speed = playback.speed.rawValue
+        guard duration > 0, duration / speed < Double(Int.max) / 400, fps >= 0,
               range.lowerBound >= 0, range.upperBound <= clip.duration else {
             throw MediaProblem(message: "请选择有效的导出片段。")
         }
         if let gif = clip.gif {
             let first = gif.index(at: range.lowerBound)
             let last = gif.index(at: range.upperBound.nextDown)
-            let spacing = fps == 0 ? 0 : 1 / Double(fps)
+            let spacing = fps == 0 ? (speed > 1 ? speed / 100 : 0) : speed / Double(fps)
             var offsets = [range.lowerBound]
             var previous = range.lowerBound
             if last > first {
                 for index in (first + 1)...last {
+                    try Task.checkCancellation()
                     let time = gif.frameStarts[index]
                     guard time - previous + 0.000_001 >= spacing else { continue }
                     offsets.append(time)
                     previous = time
                 }
             }
-            return Timing(range: range, count: offsets.count, gifOffsets: offsets)
+            return Timing(range: range, sourceCount: offsets.count, gifOffsets: offsets, playback: playback)
         }
-        let frames = (duration * Double(fps)).rounded(.up)
-        guard fps > 0, frames < Double(Int.max) else {
+        let frames = (duration * Double(fps) / speed).rounded(.up)
+        guard fps > 0, frames < Double(Int.max / 2) else {
             throw MediaProblem(message: "请选择有效的帧率或缩短导出片段。")
         }
-        return Timing(range: range, count: max(1, Int(frames)), gifOffsets: nil)
+        return Timing(range: range, sourceCount: max(1, Int(frames)), gifOffsets: nil, playback: playback)
     }
 
     static func outputSize(clip: Clip, maximumWidth: Int, crop: VideoCrop?) -> CGSize {
         let source = crop?.pixelRect(in: clip.size).size ?? clip.size
         let limit = maximumWidth == 0 ? source.width : min(source.width, Double(maximumWidth))
         let width = max(1, limit.rounded(.down))
-        let height = max(1, (source.height * width / max(1, source.width)).rounded())
-        return CGSize(width: width, height: height)
+        let height = source.height * width / max(1, source.width)
+        return crop?.ratio.pixelSize(fitting: CGSize(width: width, height: height))
+            ?? CGSize(width: width, height: max(1, height.rounded()))
     }
 
     private static func decodingSize(clip: Clip, output: CGSize, crop: VideoCrop?) -> CGSize {
@@ -389,12 +538,22 @@ enum GIFWriter {
                       height: (clip.size.height * scale).rounded(.up))
     }
 
+    private static func imageArea(clip: Clip, crop: VideoCrop?, size: CGSize, canvas: GIFCanvas) -> CGRect {
+        let bounds = CGRect(origin: .zero, size: size)
+        guard canvas == .sticker else { return bounds }
+        let content = crop?.pixelRect(in: clip.size).size ?? clip.size
+        guard content.width > 0, content.height > 0 else { return bounds }
+        return AVMakeRect(aspectRatio: content, insideRect: bounds)
+    }
+
     private static func exportFrame(
-        _ image: CGImage, crop: VideoCrop?, size: CGSize, caption: GIFCaption.Layout?
+        _ image: CGImage, crop: VideoCrop?, sourceSize: CGSize, size: CGSize, area: CGRect, caption: GIFCaption.Layout?
     ) throws -> CGImage {
         var frame = image
         if let crop {
-            let region = crop.pixelRect(in: CGSize(width: image.width, height: image.height))
+            let decoded = CGSize(width: image.width, height: image.height)
+            let region = decoded == sourceSize ? crop.pixelRect(in: decoded)
+                : crop.rect(in: decoded).integral.intersection(CGRect(origin: .zero, size: decoded))
             guard let cropped = image.cropping(to: region) else {
                 throw MediaProblem(message: "画面裁剪区域无效，请重新框选。")
             }
@@ -407,7 +566,8 @@ enum GIFWriter {
             throw MediaProblem(message: "无法调整 GIF 画面的尺寸。")
         }
         context.interpolationQuality = .high
-        context.draw(frame, in: CGRect(origin: .zero, size: size))
+        context.draw(frame, in: area)
+        context.translateBy(x: area.minX, y: area.minY)
         caption?.draw(in: context)
         guard let resized = context.makeImage() else {
             throw MediaProblem(message: "无法生成 GIF 画面。")
@@ -417,13 +577,19 @@ enum GIFWriter {
 
     private static func encode(
         clip: Clip, timing: Timing, frames: some Collection<Int>, size: CGSize, crop: VideoCrop?, caption: GIFCaption?,
-        compression: GIFCompression, colors: Int = 96, to output: URL, compressor: URL?,
+        canvas: GIFCanvas = .source, compression: GIFCompression, colors: Int = 96, to output: URL, compressor: URL?,
         progress: @Sendable (Double) async -> Void
     ) async throws {
         try Task.checkCancellation()
         let frameCount = frames.count
-        let readFrame = clip.frameReader(maximumSize: decodingSize(clip: clip, output: size, crop: crop))
-        let layout = caption?.layout(in: size)
+        // GIF stores each frame delay in an unsigned 16-bit field.
+        let maxTicks = 65_535
+        let imageCount = timing.gifOffsets == nil ? frameCount : frames.reduce(0) { count, index in
+            count + (timing.sample(index).ticks - 1) / maxTicks + 1
+        }
+        let area = imageArea(clip: clip, crop: crop, size: size, canvas: canvas)
+        let readFrame = clip.frameReader(maximumSize: decodingSize(clip: clip, output: area.size, crop: crop))
+        let layout = caption?.layout(in: area.size)
 
         let directory = output.deletingLastPathComponent()
             .appendingPathComponent(".kuangying-\(UUID().uuidString)", isDirectory: true)
@@ -432,7 +598,7 @@ enum GIFWriter {
         let staging = directory.appendingPathComponent("encoded.gif")
         let compressed = directory.appendingPathComponent("optimized.gif")
         guard let writer = CGImageDestinationCreateWithURL(staging as CFURL, UTType.gif.identifier as CFString,
-                                                            frameCount, nil) else {
+                                                            imageCount, nil) else {
             throw MediaProblem(message: "无法在选定的位置创建 GIF。")
         }
         if let loopCount = clip.gif == nil ? 0 : clip.gif?.loopCount {
@@ -443,19 +609,21 @@ enum GIFWriter {
 
         for (position, index) in frames.enumerated() {
             try Task.checkCancellation()
-            let time = timing.time(index)
-            let image = try await readFrame(time)
-            // GIF uses centiseconds. Round cumulative time to keep the loop in sync.
-            let elapsed = time - timing.range.lowerBound
-            let next = timing.time(index + 1) - timing.range.lowerBound
-            let delay = max(clip.gif == nil ? 0.02 : 0.01, ((next * 100).rounded() - (elapsed * 100).rounded()) / 100)
+            let sample = timing.sample(index)
+            let image = try await readFrame(sample.time)
             try autoreleasepool {
-                let frame = try exportFrame(image, crop: crop, size: size, caption: layout)
-                let properties = [kCGImagePropertyGIFDictionary: [
-                    kCGImagePropertyGIFDelayTime: delay,
-                    kCGImagePropertyGIFUnclampedDelayTime: delay
-                ]]
-                CGImageDestinationAddImage(writer, frame, properties as CFDictionary)
+                let frame = try exportFrame(image, crop: crop, sourceSize: clip.size, size: size, area: area, caption: layout)
+                var ticks = sample.ticks
+                while ticks > 0 {
+                    let chunk = min(ticks, maxTicks)
+                    let delay = Double(chunk) / 100
+                    let properties = [kCGImagePropertyGIFDictionary: [
+                        kCGImagePropertyGIFDelayTime: delay,
+                        kCGImagePropertyGIFUnclampedDelayTime: delay
+                    ]]
+                    CGImageDestinationAddImage(writer, frame, properties as CFDictionary)
+                    ticks -= chunk
+                }
             }
             if position % max(1, frameCount / 100) == 0 {
                 await progress(0.95 * Double(position + 1) / Double(frameCount))
@@ -611,7 +779,7 @@ enum VideoWriter {
     }
 
     static func croppedRegion(_ crop: VideoCrop, in size: CGSize) -> CGRect? {
-        let region = crop.pixelRect(in: size)
+        let region = crop.pixelRect(in: size, alignment: 2)
         guard !region.isNull, region.width >= 2, region.height >= 2 else { return nil }
         return CGRect(x: region.minX, y: region.minY,
                       width: (region.width / 2).rounded(.down) * 2,
@@ -653,6 +821,22 @@ func exportFileSize(_ url: URL) throws -> Int {
         throw MediaProblem(message: "无法读取导出文件大小。")
     }
     return bytes
+}
+
+func moveExportToAvailableName(_ source: URL, in directory: URL, basename: String, fileExtension: String? = nil) throws -> URL {
+    var suffix = 1
+    while true {
+        try Task.checkCancellation()
+        let name = suffix == 1 ? basename : "\(basename)-\(suffix)"
+        let component = directory.appendingPathComponent(name, isDirectory: fileExtension == nil)
+        let target = fileExtension.map { component.appendingPathExtension($0) } ?? component
+        do {
+            try FileManager.default.moveItem(at: source, to: target)
+            return target
+        } catch let error as CocoaError where error.code == .fileWriteFileExists {
+            suffix += 1
+        }
+    }
 }
 
 private func protectOriginal(_ input: URL, from output: URL) throws {

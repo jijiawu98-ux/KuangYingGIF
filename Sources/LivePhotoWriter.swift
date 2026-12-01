@@ -1,5 +1,6 @@
 import AVFoundation
 import ImageIO
+import Photos
 import UniformTypeIdentifiers
 
 enum LivePhotoWriter {
@@ -63,15 +64,43 @@ enum LivePhotoWriter {
         try await writePair(from: trimmed, coverOffset: cover - selection.lowerBound,
                             in: pair, basename: basename, progress: progress)
 
+        return try moveExportToAvailableName(pair, in: directory, basename: basename)
+    }
+
+    static func saveToPhotos(
+        clip: Clip, range: ClosedRange<Double>, playhead: Double, crop: VideoCrop?,
+        name: String, progress: @escaping @Sendable (Double) async -> Void
+    ) async throws {
         try Task.checkCancellation()
-        var destination = directory.appendingPathComponent(basename, isDirectory: true)
-        var suffix = 2
-        while fileManager.fileExists(atPath: destination.path) {
-            destination = directory.appendingPathComponent("\(basename)-\(suffix)", isDirectory: true)
-            suffix += 1
+        var status = PHPhotoLibrary.authorizationStatus(for: .addOnly)
+        if status == .notDetermined {
+            status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         }
-        try fileManager.moveItem(at: pair, to: destination)
-        return destination
+        try Task.checkCancellation()
+        guard status == .authorized || status == .limited else {
+            throw MediaProblem(message: "请在「系统设置 → 隐私与安全性 → 照片」允许框影 GIF 添加照片，或选择导出为文件。")
+        }
+
+        let fileManager = FileManager.default
+        let temporary = fileManager.temporaryDirectory
+            .appendingPathComponent("KuangYing-live-photos-\(UUID())", isDirectory: true)
+        try fileManager.createDirectory(at: temporary, withIntermediateDirectories: false)
+        defer { try? fileManager.removeItem(at: temporary) }
+        let pair = try await write(clip: clip, range: range, playhead: playhead, crop: crop,
+                                   in: temporary, name: name) { value in
+            await progress(value * 0.95)
+        }
+        let basename = name + "-Live"
+        let cover = pair.appendingPathComponent(basename + ".jpg")
+        let motion = pair.appendingPathComponent(basename + ".mov")
+        await progress(0.97)
+        try Task.checkCancellation()
+        try await PHPhotoLibrary.shared().performChanges {
+            let asset = PHAssetCreationRequest.forAsset()
+            asset.addResource(with: .photo, fileURL: cover, options: nil)
+            asset.addResource(with: .pairedVideo, fileURL: motion, options: nil)
+        }
+        await progress(1)
     }
 
     private static func coverTime(in range: ClosedRange<Double>, playhead: Double) -> Double {
