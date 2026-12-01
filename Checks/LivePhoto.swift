@@ -24,12 +24,13 @@ struct LivePhotoCheck {
             }
             print("PASS: Live Photo 预计 \(estimate) B，JPG 和 MOV 实测合计 \(actual) B。")
 
-            let second = try await LivePhotoWriter.write(clip: clip, range: 3...4, playhead: 4, crop: nil,
+            let square = VideoCrop(rect: CGRect(x: 0, y: 0, width: 1, height: 1), ratio: .square)
+            let second = try await LivePhotoWriter.write(clip: clip, range: 3...4, playhead: 4, crop: square,
                                                          in: directory, name: "测试") { _ in }
-            try await verify(second, size: clip.size, duration: 1, markerTime: 0.97)
-            let encoded = try await VideoWriter.encodeEstimate(clip: clip, range: 3...4, crop: nil)
+            try await verify(second, size: CGSize(width: 180, height: 180), duration: 1, markerTime: 0.97)
+            let encoded = try await VideoWriter.encodeEstimate(clip: clip, range: 3...4, crop: square)
             let sharedEstimate = try await LivePhotoWriter.estimateSize(clip: clip, range: 3...4, playhead: 4,
-                                                                      crop: nil, using: encoded)
+                                                                      crop: square, using: encoded)
             let shortFiles = try FileManager.default.contentsOfDirectory(at: second, includingPropertiesForKeys: nil)
             let shortActual = try shortFiles.reduce(0) { try $0 + exportFileSize($1) }
             guard abs(Double(sharedEstimate) / Double(shortActual) - 1) < 0.06 else {
@@ -39,7 +40,7 @@ struct LivePhotoCheck {
             guard first != second, FileManager.default.fileExists(atPath: first.path) else {
                 throw MediaProblem(message: "重复导出没有保留上一份文件。")
             }
-            print("PASS: PhotoKit 识别 3 秒竖屏裁剪和 1 秒选段，音轨、封面时间、配对标识和重复导出均正确。")
+            print("PASS: PhotoKit 识别 3 秒竖屏裁剪和 1 秒方形裁剪，音轨、封面时间、配对标识和重复导出均正确。")
         } catch {
             fputs("FAIL: \(error)\n", stderr)
             exit(1)

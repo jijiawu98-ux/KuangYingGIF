@@ -88,6 +88,25 @@ struct Smoke {
         precondition(croppedEstimate == (try? Data(contentsOf: cropped).count))
         print("PASS: GIF 160 × 45、MP4 160 × 44，尺寸和显示值相同。GIF 保留 30 帧，验证裁剪取样像素及预估大小。")
 
+        let portrait = VideoCrop(rect: CGRect(x: 0.1, y: 0.05, width: 0.8, height: 0.9), ratio: .portrait)
+        let portraitVideo = directory.appendingPathComponent("竖屏裁剪.mp4")
+        try await VideoWriter.write(clip: clip, range: timeline.range, crop: portrait, to: portraitVideo) { _ in }
+        let loadedPortrait = try await Clip.load(portraitVideo)
+        precondition(loadedPortrait.size == CGSize(width: 90, height: 160))
+        let portraitGIF = directory.appendingPathComponent("竖屏倒放.gif")
+        let reverse = GIFPlayback(direction: .reverse, speed: .double)
+        try await GIFWriter.write(clip: clip, range: timeline.range, fps: 15, maximumWidth: 70,
+                                  crop: portrait, playback: reverse, to: portraitGIF) { _ in }
+        let reversed = try await Clip.load(portraitGIF).gif!
+        let reversedStart = try await reversed.image(at: 0, maximumSize: reversed.size)
+        let reversedEnd = try await reversed.image(at: reversed.frameStarts.count - 1, maximumSize: reversed.size)
+        let startColor = sample(reversedStart)
+        let endColor = sample(reversedEnd)
+        precondition(reversed.size == CGSize(width: 63, height: 112) && reversed.duration == 1
+                     && reversed.frameStarts.count == 15)
+        precondition(startColor[2] > startColor[0] + 60 && endColor[0] > endColor[2] + 60)
+        print("PASS: 9:16 MP4、限宽之后的 9:16 GIF，以及视频两倍速倒放。")
+
         if CommandLine.arguments.count > 2 {
             let compressor = URL(fileURLWithPath: CommandLine.arguments[2])
             let lossless = directory.appendingPathComponent("lossless.gif")
@@ -128,6 +147,15 @@ struct Smoke {
             print("PASS: 标准 \(originalBytes) B，无损 \(losslessBytes) B，有损 \(lossyBytes) B；gifdiff 确认无损版画面与时长一致。")
             try await checkGIFSampling(in: directory, compressor: compressor)
             try await checkLimitedGIF(clip, crop: crop, in: directory, compressor: compressor)
+            try await checkSharePresets(clip, in: directory, compressor: compressor)
+            let prepared = try await GIFWriter.prepare(
+                clip: clip, range: 3...5, settings: .limited(bytes: 900_000), crop: portrait, name: "往返",
+                playback: .init(direction: .bounce, speed: .half), compressor: compressor
+            ) { _ in }
+            let timed = try await Clip.load(prepared.url).gif!
+            precondition(prepared.bytes <= 900_000 && timed.size == prepared.size && timed.size.width * 16 == timed.size.height * 9)
+            precondition(timed.duration == 7.87)
+            print("PASS: 限大小导出保留 9:16 和半速往返时序。")
         }
 
         let original = try Data(contentsOf: gif)
@@ -153,6 +181,31 @@ struct Smoke {
         print("PASS: 12 秒视频、缩放和滚动边界、选段首尾帧、30 帧 / 160×90 / 2.00 秒 GIF、取消后保留原文件且无临时文件。")
 
         try await checkVideoExport(clip, in: directory)
+    }
+
+    private static func checkSharePresets(_ clip: Clip, in directory: URL, compressor: URL) async throws {
+        let chat = try await GIFWriter.prepare(
+            clip: clip, range: 3...5, settings: .limited(bytes: 2_000_000),
+            crop: nil, name: "聊天动图", compressor: compressor
+        ) { _ in }
+        let chatImage = try AnimatedGIF(url: chat.url)
+        precondition(chat.bytes <= 2_000_000 && chatImage.size == CGSize(width: 320, height: 180))
+        precondition(chatImage.duration == 2)
+
+        let sticker = try await GIFWriter.prepare(
+            clip: clip, range: 3...5, settings: .limited(bytes: 900_000, canvas: .sticker),
+            crop: nil, name: "添加表情", compressor: compressor
+        ) { _ in }
+        let stickerImage = try AnimatedGIF(url: sticker.url)
+        precondition(sticker.bytes <= 900_000 && sticker.size == CGSize(width: 240, height: 240))
+        precondition(stickerImage.size == sticker.size && stickerImage.duration == 2)
+        let frame = try await stickerImage.image(at: 0, maximumSize: stickerImage.size)
+        precondition(sample(frame, x: 120, y: 20).last == 0 && sample(frame, x: 120, y: 220).last == 0)
+        precondition(sample(frame, x: 10, y: 120).last == 255 && sample(frame, x: 230, y: 120).last == 255)
+        let output = directory.appendingPathComponent("透明画布表情.gif")
+        try await sticker.save(to: output)
+        precondition(sticker.bytes == (try? exportFileSize(output)))
+        print("PASS: 聊天动图保留 16:9；添加表情保留完整画面、透明留边、240×240 和实际大小上限。")
     }
 
     private static func checkLimitedGIF(_ clip: Clip, crop: VideoCrop, in directory: URL, compressor: URL) async throws {

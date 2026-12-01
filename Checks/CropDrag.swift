@@ -6,8 +6,8 @@ struct CropDragCheck {
         let bounds = CGRect(x: 0, y: 0, width: 200, height: 120)
         let crop = CGRect(x: 20, y: 15, width: 80, height: 45)
 
-        func drag(_ start: CGPoint, _ end: CGPoint, existing: CGRect? = nil) -> CGRect? {
-            VideoCropDrag.selection(from: start, to: end, existing: existing, in: bounds)
+        func drag(_ start: CGPoint, _ end: CGPoint, existing: CGRect? = nil, ratio: CropRatio = .free) -> CGRect? {
+            VideoCropDrag.selection(from: start, to: end, existing: existing, in: bounds, aspect: ratio.aspect)
         }
 
         precondition(drag(CGPoint(x: 18, y: 12), CGPoint(x: 220, y: 55))
@@ -27,6 +27,14 @@ struct CropDragCheck {
                      == CGRect(x: 125, y: 15, width: 60, height: 65))
         precondition(drag(CGPoint(x: 1, y: 1), CGPoint(x: 31, y: 21), existing: bounds)
                      == CGRect(x: 30, y: 20, width: 170, height: 100))
-        print("PASS: 新建、移动保持尺寸、四角缩放、边界限制、重画与全画面缩小。")
+        precondition(drag(CGPoint(x: 60, y: 35), CGPoint(x: 350, y: 220), existing: crop, ratio: .landscape)
+                     == CGRect(x: 120, y: 75, width: 80, height: 45))
+        precondition(drag(CGPoint(x: 20, y: 15), CGPoint(x: 4, y: 6), existing: crop, ratio: .landscape)
+                     == CGRect(x: 4, y: 6, width: 96, height: 54))
+        precondition(drag(CGPoint(x: 190, y: 100), CGPoint(x: -40, y: -100), ratio: .portrait)
+                     == CGRect(x: 133.75, y: 0, width: 56.25, height: 100))
+        precondition(CropRatio.landscape.pixelSize(fitting: CGSize(width: 191, height: 100), alignment: 2)
+                     == CGSize(width: 160, height: 90))
+        print("PASS: 自由和固定比例新建、移动、四角缩放及边界限制。")
     }
 }

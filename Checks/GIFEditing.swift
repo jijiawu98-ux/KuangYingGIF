@@ -1,8 +1,10 @@
-import Foundation
+import AppKit
 import ImageIO
+import UniformTypeIdentifiers
 
 @main
 struct GIFEditingCheck {
+    @MainActor
     static func main() async throws {
         let directory = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         let input = directory.appendingPathComponent("transparent.gif")
@@ -41,7 +43,43 @@ struct GIFEditingCheck {
         let edited = try await Clip.load(shortened).gif!
         precondition(edited.size == CGSize(width: 6, height: 6))
         precondition(edited.frameStarts == [0, 0.19] && edited.duration == 0.25)
+
+        let variants: [(GIFPlayback, [Int], [Double], Double)] = [
+            (.init(direction: .reverse), [3, 2, 1, 0], [0, 0.05, 0.17, 0.39], 0.46),
+            (.init(direction: .bounce, speed: .half), [0, 1, 2, 3, 2, 1], [0, 0.14, 0.58, 0.82, 0.92, 1.16], 1.60),
+            (.init(speed: .double), [0, 1, 2, 3], [0, 0.04, 0.15, 0.21], 0.23)
+        ]
+        for (playback, order, starts, duration) in variants {
+            let file = directory.appendingPathComponent("playback-\(playback.direction.rawValue)-\(playback.speed.rawValue).gif")
+            try await GIFWriter.write(clip: clip, range: 0...clip.duration, fps: 0, maximumWidth: 0,
+                                      playback: playback, to: file) { _ in }
+            let rendered = try await Clip.load(file).gif!
+            precondition(rendered.frameStarts == starts && rendered.duration == duration,
+                         "GIF 播放效果的时长错误：\(rendered.frameStarts)，总长 \(rendered.duration)")
+            for (index, original) in order.enumerated() {
+                let before = try await source.image(at: original, maximumSize: source.size)
+                let after = try await rendered.image(at: index, maximumSize: rendered.size)
+                precondition(pixels(before) == pixels(after), "GIF 播放效果的帧顺序或透明度错误")
+            }
+            let estimate = try await GIFWriter.estimateSize(clip: clip, range: 0...clip.duration, fps: 0, maximumWidth: 0,
+                                                             compression: .standard, playback: playback)
+            precondition(estimate == (try? exportFileSize(file)))
+        }
+
         let original = try Data(contentsOf: input)
+        var longDelay = original
+        let control = longDelay.range(of: Data([0x21, 0xf9, 4, 5, 7, 0, 0, 0]))!
+        longDelay.replaceSubrange((control.lowerBound + 4)..<(control.lowerBound + 6), with: [0xff, 0xff])
+        let held = directory.appendingPathComponent("held-frame.gif")
+        try longDelay.write(to: held)
+        let longClip = try await Clip.load(held)
+        let slow = directory.appendingPathComponent("slow-frame.gif")
+        try await GIFWriter.write(clip: longClip, range: 0...655.35, fps: 0, maximumWidth: 0,
+                                  playback: .init(speed: .half), to: slow) { _ in }
+        let slowed = try await Clip.load(slow).gif!
+        precondition(slowed.frameStarts == [0, 655.35] && slowed.duration == 1310.7)
+        print("PASS: 倒放、半速往返、两倍速、透明画面、超长延时和成品大小估算。")
+
         do {
             try await GIFWriter.write(clip: clip, range: 0...clip.duration, fps: 0, maximumWidth: 0, to: input) { _ in }
             preconditionFailure("导出成功覆盖了输入 GIF")
@@ -51,6 +89,13 @@ struct GIFEditingCheck {
         let preserved = try Data(contentsOf: input)
         precondition(preserved == original)
         print("PASS: 部分帧合成、透明像素、不同帧时长、循环次数，以及首尾帧截短和裁剪。")
+
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        try copyGIF(unchanged, to: pasteboard)
+        let exported = try Data(contentsOf: unchanged)
+        precondition(pasteboard.data(forType: .init(UTType.gif.identifier)) == exported)
+        print("PASS: 剪贴板得到完整 GIF，与成品逐字节相同。")
     }
 
     private static func pixels(_ image: CGImage) -> [UInt8] {
