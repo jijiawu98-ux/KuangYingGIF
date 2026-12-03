@@ -39,14 +39,21 @@ struct BatchExportCheck {
 
         studio.setUpper(5)
         studio.setLower(4)
-        studio.setCropRatio(.square)
+        studio.setCropRatio(.photo)
         studio.seek(to: 4.4)
+        studio.setLiveCover()
+        studio.liveIncludesSound = false
+        studio.seek(to: 4.9)
+        precondition(studio.liveOptions.coverTime == 4.4)
         studio.queueSelection()
         studio.queuedExports[3].name = "回合三"
         studio.queuedExports[3].format = .livePhoto
 
         studio.setCrop(nil)
         studio.setUpper(6)
+        studio.setLower(5)
+        precondition(studio.liveCover == nil && studio.liveOptions.coverTime == 5)
+        studio.liveIncludesSound = true
         studio.maximumWidth = 320
         studio.exportQueued(to: destination)
         try await waitUntil { studio.canEdit }
@@ -62,6 +69,9 @@ struct BatchExportCheck {
         let live = destination.appendingPathComponent("回合三-Live", isDirectory: true)
         let cover = live.appendingPathComponent("回合三-Live.jpg")
         let motion = live.appendingPathComponent("回合三-Live.mov")
+        let movie = try await Clip.load(motion)
+        let audio = try await AVURLAsset(url: motion).loadTracks(withMediaType: .audio)
+        precondition(movie.size == CGSize(width: 180, height: 240) && audio.isEmpty)
         let resources: Set<PHAssetResourceType> = try await withCheckedThrowingContinuation { continuation in
             PHLivePhoto.request(withResourceFileURLs: [cover, motion], placeholderImage: nil,
                                 targetSize: .zero, contentMode: .aspectFit) { photo, info in
@@ -96,6 +106,23 @@ struct BatchExportCheck {
         let unmodified = try Data(contentsOf: source)
         precondition(unmodified == original)
         print("PASS: 取消后保留待导出片段，源视频保持原样，清除了本次临时文件。")
+
+        let bytes = (0..<12).map { Data("并发片段 \($0)".utf8) }
+        let names = try await withThrowingTaskGroup(of: URL.self) { group in
+            for (index, data) in bytes.enumerated() {
+                group.addTask {
+                    let staging = destination.appendingPathComponent("并发样例-\(index).tmp")
+                    try data.write(to: staging)
+                    return try moveExportToAvailableName(staging, in: destination, basename: "并发片段", fileExtension: "gif")
+                }
+            }
+            var results: [URL] = []
+            for try await url in group { results.append(url) }
+            return results
+        }
+        let payloads = try names.map { try Data(contentsOf: $0) }
+        precondition(Set(names).count == bytes.count && Set(payloads) == Set(bytes))
+        print("PASS: 12 个并发导出自动选出不同的文件名，所有内容都保留。")
     }
 
     @MainActor

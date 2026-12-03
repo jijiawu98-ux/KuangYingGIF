@@ -90,6 +90,16 @@ struct GIFEditingCheck {
         precondition(preserved == original)
         print("PASS: 部分帧合成、透明像素、不同帧时长、循环次数，以及首尾帧截短和裁剪。")
 
+        let longStem = String(repeating: "猫", count: 83)
+        let longInput = directory.appendingPathComponent(longStem + ".gif")
+        try original.write(to: longInput)
+        let longName = try await Clip.load(longInput)
+        let prepared = try await GIFWriter.prepare(clip: longName, range: 0...longName.duration,
+            settings: .manual(fps: 0, maximumWidth: 0, compression: .standard),
+            crop: nil, name: longStem + "-编辑") { _ in }
+        precondition(prepared.bytes > 0 && prepared.url.lastPathComponent.utf8.count <= 255)
+        print("PASS: 接近文件名长度上限的素材也可以打开、编辑并生成 GIF。")
+
         let pasteboard = NSPasteboard.withUniqueName()
         defer { pasteboard.releaseGlobally() }
         try copyGIF(unchanged, to: pasteboard)

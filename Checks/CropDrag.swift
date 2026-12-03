@@ -35,6 +35,10 @@ struct CropDragCheck {
                      == CGRect(x: 133.75, y: 0, width: 56.25, height: 100))
         precondition(CropRatio.landscape.pixelSize(fitting: CGSize(width: 191, height: 100), alignment: 2)
                      == CGSize(width: 160, height: 90))
+        precondition(CropRatio.photo.pixelSize(fitting: CGSize(width: 180, height: 320), alignment: 2)
+                     == CGSize(width: 180, height: 240))
+        precondition(drag(CGPoint(x: 10, y: 20), CGPoint(x: 200, y: 120), ratio: .photo)
+                     == CGRect(x: 10, y: 20, width: 75, height: 100))
         print("PASS: 自由和固定比例新建、移动、四角缩放及边界限制。")
     }
 }

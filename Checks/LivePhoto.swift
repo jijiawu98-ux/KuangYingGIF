@@ -13,41 +13,70 @@ struct LivePhotoCheck {
             let clip = try await Clip.load(URL(fileURLWithPath: CommandLine.arguments[1]))
             let directory = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
             let crop = VideoCrop(rect: CGRect(x: 0.1, y: 0.2, width: 0.6, height: 0.5))
-            let first = try await LivePhotoWriter.write(clip: clip, range: 2...8, playhead: 4.35, crop: crop,
-                                                        in: directory, name: "测试") { _ in }
+            let originalSound = LivePhotoWriter.Options(coverTime: 4.35)
+            let firstPreview = try await LivePhotoWriter.prepare(clip: clip, range: 2...8, options: originalSound,
+                                                                 crop: crop, name: "测试") { _ in }
+            let first = try await firstPreview.save(in: directory)
             try await verify(first, size: CGSize(width: 108, height: 160), duration: 3, markerTime: 1.5)
-            let estimate = try await LivePhotoWriter.estimateSize(clip: clip, range: 2...8, playhead: 4.35, crop: crop)
-            let files = try FileManager.default.contentsOfDirectory(at: first, includingPropertiesForKeys: nil)
-            let actual = try files.reduce(0) { try $0 + exportFileSize($1) }
-            guard abs(Double(estimate) / Double(actual) - 1) < 0.06 else {
+            let estimate = try await LivePhotoWriter.estimateSize(clip: clip, range: 2...8, options: originalSound, crop: crop)
+            try verifyMatchesPreview(first, preview: firstPreview)
+            guard firstPreview.hasSound, abs(Double(estimate) / Double(firstPreview.bytes) - 1) < 0.06 else {
                 throw MediaProblem(message: "Live Photo 合计大小估算偏差过大。")
             }
-            print("PASS: Live Photo 预计 \(estimate) B，JPG 和 MOV 实测合计 \(actual) B。")
+            print("PASS: Live Photo 预计 \(estimate) B，JPG 和 MOV 实测合计 \(firstPreview.bytes) B。")
 
             let square = VideoCrop(rect: CGRect(x: 0, y: 0, width: 1, height: 1), ratio: .square)
-            let second = try await LivePhotoWriter.write(clip: clip, range: 3...4, playhead: 4, crop: square,
-                                                         in: directory, name: "测试") { _ in }
+            let lastFrame = LivePhotoWriter.Options(coverTime: 4)
+            let secondPreview = try await LivePhotoWriter.prepare(clip: clip, range: 3...4, options: lastFrame,
+                                                                  crop: square, name: "测试") { _ in }
+            let second = try await secondPreview.save(in: directory)
             try await verify(second, size: CGSize(width: 180, height: 180), duration: 1, markerTime: 0.97)
             let encoded = try await VideoWriter.encodeEstimate(clip: clip, range: 3...4, crop: square)
-            let sharedEstimate = try await LivePhotoWriter.estimateSize(clip: clip, range: 3...4, playhead: 4,
+            let sharedEstimate = try await LivePhotoWriter.estimateSize(clip: clip, range: 3...4, options: lastFrame,
                                                                       crop: square, using: encoded)
-            let shortFiles = try FileManager.default.contentsOfDirectory(at: second, includingPropertiesForKeys: nil)
-            let shortActual = try shortFiles.reduce(0) { try $0 + exportFileSize($1) }
-            guard abs(Double(sharedEstimate) / Double(shortActual) - 1) < 0.06 else {
+            try verifyMatchesPreview(second, preview: secondPreview)
+            guard abs(Double(sharedEstimate) / Double(secondPreview.bytes) - 1) < 0.06 else {
                 throw MediaProblem(message: "共用 MP4 的 Live Photo 估算偏差过大。")
             }
-            print("PASS: 共用短 MP4，Live Photo 预计 \(sharedEstimate) B，实测 \(shortActual) B。")
+            print("PASS: 共用短 MP4，Live Photo 预计 \(sharedEstimate) B，实测 \(secondPreview.bytes) B。")
             guard first != second, FileManager.default.fileExists(atPath: first.path) else {
                 throw MediaProblem(message: "重复导出没有保留上一份文件。")
             }
-            print("PASS: PhotoKit 识别 3 秒竖屏裁剪和 1 秒方形裁剪，音轨、封面时间、配对标识和重复导出均正确。")
+
+            let photo = VideoCrop(rect: CGRect(x: 0, y: 0, width: 1, height: 1), ratio: .photo)
+            let muted = LivePhotoWriter.Options(coverTime: 4.6, includeSound: false)
+            let silentPreview = try await LivePhotoWriter.prepare(clip: clip, range: 4...5, options: muted,
+                                                                  crop: photo, name: "框影-手机验收") { _ in }
+            let third = try await silentPreview.save(in: directory)
+            try verifyMatchesPreview(third, preview: silentPreview)
+            try await verify(third, size: CGSize(width: 180, height: 240), duration: 1, markerTime: 0.6, hasSound: false)
+            guard !silentPreview.hasSound, silentPreview.size == CGSize(width: 180, height: 240),
+                  abs(silentPreview.duration - 1) < 0.06 else {
+                throw MediaProblem(message: "实况预览和静音成品不一致。")
+            }
+            print("PASS: 保留原声和静音均可配对；预览与实际保存的 JPG 和 MOV 逐字节相同。")
         } catch {
             fputs("FAIL: \(error)\n", stderr)
             exit(1)
         }
     }
 
-    private static func verify(_ directory: URL, size: CGSize, duration: Double, markerTime: Double) async throws {
+    private static func verifyMatchesPreview(_ directory: URL, preview: LivePhotoWriter.Prepared) throws {
+        var total = 0
+        for source in [preview.coverURL, preview.motionURL] {
+            let copy = directory.appendingPathComponent(source.lastPathComponent)
+            let data = try Data(contentsOf: copy)
+            guard data == (try Data(contentsOf: source)) else {
+                throw MediaProblem(message: "保存的实况和成品预览不同。")
+            }
+            total += data.count
+        }
+        guard total == preview.bytes else { throw MediaProblem(message: "成品预览大小有误。") }
+    }
+
+    private static func verify(
+        _ directory: URL, size: CGSize, duration: Double, markerTime: Double, hasSound: Bool = true
+    ) async throws {
         let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
         guard files.count == 2, let jpg = files.first(where: { $0.pathExtension == "jpg" }),
               let mov = files.first(where: { $0.pathExtension == "mov" }),
@@ -64,7 +93,7 @@ struct LivePhotoCheck {
         let metadata = try await asset.load(.metadata)
         let audio = try await asset.loadTracks(withMediaType: .audio)
         let id = try await metadata.first(where: { $0.identifier == .quickTimeMetadataContentIdentifier })?.load(.stringValue)
-        guard id == photoID, clip.size == size, abs(clip.duration - duration) < 0.06, audio.count == 1,
+        guard id == photoID, clip.size == size, abs(clip.duration - duration) < 0.06, audio.count == (hasSound ? 1 : 0),
               let track = try await asset.loadTracks(withMediaType: .metadata).first else {
             throw MediaProblem(message: "MOV 配对信息、尺寸、时长或音轨有误。")
         }
