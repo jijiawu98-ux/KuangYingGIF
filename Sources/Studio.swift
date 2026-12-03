@@ -23,8 +23,19 @@ final class Studio: ObservableObject {
 
     enum Activity: Equatable {
         case idle, dialog, loading, selecting, starting, recording, finishing
-        case preparingGIF, savingToPhotos, exportingQueue
+        case preparingGIF, preparingLive, savingToPhotos, exportingQueue
         case exporting(ExportFormat)
+    }
+
+    enum ExportNotice: Equatable {
+        case saved(String), photos
+
+        var text: String {
+            switch self {
+            case .saved(let message): message
+            case .photos: "已存入照片"
+            }
+        }
     }
 
     enum GIFSizeMode: String, CaseIterable {
@@ -57,7 +68,7 @@ final class Studio: ObservableObject {
     fileprivate struct ExportSelection: Sendable {
         let range: ClosedRange<Double>
         let crop: VideoCrop?
-        let playhead: Double
+        let live: LivePhotoWriter.Options
         let gif: GIFSelection?
     }
 
@@ -70,12 +81,7 @@ final class Studio: ObservableObject {
 
         var range: ClosedRange<Double> { selection.range }
 
-        fileprivate var filename: String {
-            let separators = CharacterSet(charactersIn: "/:").union(.controlCharacters)
-            let cleaned = name.components(separatedBy: separators).joined(separator: "-")
-                .trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
-            return cleaned.isEmpty ? "片段" : String(cleaned.unicodeScalars.prefix(48))
-        }
+        fileprivate var filename: String { exportFileStem(name) }
     }
 
     let player = AVPlayer()
@@ -84,7 +90,11 @@ final class Studio: ObservableObject {
         didSet { if crop != oldValue { discardShortVideoEstimate() } }
     }
     @Published private(set) var timeline: TimelineState? {
-        didSet { if timeline?.range != oldValue?.range { discardShortVideoEstimate() } }
+        didSet {
+            guard timeline?.range != oldValue?.range else { return }
+            discardShortVideoEstimate()
+            if let liveCover, timeline?.range.contains(liveCover) != true { self.liveCover = nil }
+        }
     }
     @Published private(set) var position = 0.0
     @Published private(set) var playing = false
@@ -94,7 +104,7 @@ final class Studio: ObservableObject {
     @Published private(set) var progress = 0.0
     @Published var problem: String?
     @Published private(set) var recentFile: URL?
-    @Published private(set) var exportNotice: String?
+    @Published private(set) var exportNotice: ExportNotice?
     @Published var queuedExports: [QueuedExport] = []
     @Published private(set) var recoveredRecording: URL?
     @Published var fps = 15
@@ -108,7 +118,10 @@ final class Studio: ObservableObject {
     @Published var gifOutputPlayback = GIFPlayback()
     @Published var editingText = false
     @Published var loopSelection = false
+    @Published private(set) var liveCover: Double?
+    @Published var liveIncludesSound = true
     @Published var previewedGIF: GIFWriter.Prepared?
+    @Published var previewedLive: LivePhotoWriter.Prepared?
     @Published private var preparedGIF: (selection: GIFSelection, result: GIFWriter.Prepared)?
 
     weak var window: NSWindow?
@@ -128,10 +141,15 @@ final class Studio: ObservableObject {
     private var recordingPanel: NSPanel?
     private var captureDeadline: Task<Void, Never>?
 
-    var canEdit: Bool { activity == .idle && clip != nil && previewedGIF == nil }
+    private var showingExportPreview: Bool { previewedGIF != nil || previewedLive != nil }
+    var canEdit: Bool { activity == .idle && clip != nil && !showingExportPreview }
     var canExportGIF: Bool { canEdit && gifSettings != nil }
     var canExportVideo: Bool { canEdit && clip?.gif == nil }
     var canQueueSelection: Bool { canExportVideo || canExportGIF }
+    var canSetLiveCover: Bool { canExportVideo && timeline?.range.contains(position) == true }
+    var liveOptions: LivePhotoWriter.Options {
+        LivePhotoWriter.Options(coverTime: liveCover ?? position, includeSound: liveIncludesSound)
+    }
     var activeCaption: GIFCaption? { caption.hasText ? caption : nil }
     var gifMaximumWidth: Int { clip?.gif == nil ? maximumWidth : importedGIFWidth }
     var gifSettings: GIFSettings? {
@@ -184,7 +202,7 @@ final class Studio: ObservableObject {
     }
 
     func openMedia() {
-        guard activity == .idle, previewedGIF == nil else { return }
+        guard activity == .idle, !showingExportPreview else { return }
         let panel = NSOpenPanel()
         panel.title = "打开视频或 GIF"
         panel.allowedContentTypes = [.movie, .video, .gif]
@@ -199,7 +217,7 @@ final class Studio: ObservableObject {
 
     @discardableResult
     func dropMedia(_ urls: [URL]) -> Bool {
-        guard activity == .idle, previewedGIF == nil, let url = urls.first, url.isFileURL,
+        guard activity == .idle, !showingExportPreview, let url = urls.first, url.isFileURL,
               confirmReplacingSource() else { return false }
         importMedia(url)
         return true
@@ -238,6 +256,7 @@ final class Studio: ObservableObject {
                 }
                 crop = nil
                 caption = GIFCaption()
+                liveCover = nil
                 clip = newClip
                 timeline = TimelineState(duration: newClip.duration, minimumSelection: newClip.gif == nil ? 0.02 : 0.01)
                 ownedVideo = isRecording ? url : nil
@@ -436,21 +455,70 @@ final class Studio: ObservableObject {
     func exportVideo() { export(.video) }
     func exportLivePhoto() { export(.livePhoto) }
 
-    private var exportSelection: ExportSelection? {
-        guard let range = timeline?.range else { return nil }
-        return ExportSelection(range: range, crop: crop, playhead: position, gif: gifSelection)
+    func setLiveCover() {
+        guard canSetLiveCover else { return }
+        pause()
+        liveCover = position
     }
 
-    func saveLiveToPhotos() {
+    func clearLiveCover() {
+        guard canExportVideo else { return }
+        liveCover = nil
+    }
+
+    private var exportSelection: ExportSelection? {
+        guard let range = timeline?.range else { return nil }
+        return ExportSelection(range: range, crop: crop, live: liveOptions, gif: gifSelection)
+    }
+
+    func previewLivePhoto() {
         guard canExportVideo, let clip, let selection = exportSelection else { return }
         let name = title
         pause()
+        runExport(.preparingLive, failureMessage: "实况预览失败。") { update in
+            self.previewedLive = try await LivePhotoWriter.prepare(clip: clip, range: selection.range,
+                options: selection.live, crop: selection.crop, name: name, progress: update)
+        }
+    }
+
+    func saveLivePreview(_ live: LivePhotoWriter.Prepared) {
+        guard activity == .idle, previewedLive === live,
+              let folder = exportDestination(for: .livePhoto, name: title) else { return }
+        previewedLive = nil
+        recentFile = nil
+        exportNotice = nil
+        runExport(.exporting(.livePhoto), failureMessage: "实况保存失败。") { _ in
+            self.recentFile = try await live.save(in: folder)
+            self.exportNotice = .saved("已保存实况")
+        }
+    }
+
+    func saveLiveToPhotos(_ preview: LivePhotoWriter.Prepared? = nil) {
+        guard activity == .idle, let clip, clip.gif == nil, let selection = exportSelection,
+              preview.map({ previewedLive === $0 }) ?? canExportVideo else { return }
+        let name = title
+        pause()
+        previewedLive = nil
         recentFile = nil
         exportNotice = nil
         runExport(.savingToPhotos, failureMessage: "存入照片失败。") { update in
-            try await LivePhotoWriter.saveToPhotos(clip: clip, range: selection.range, playhead: selection.playhead,
-                                                  crop: selection.crop, name: name, progress: update)
-            self.exportNotice = "已存入照片"
+            let live: LivePhotoWriter.Prepared
+            if let preview {
+                live = preview
+            } else {
+                live = try await LivePhotoWriter.prepare(clip: clip, range: selection.range, options: selection.live,
+                                                         crop: selection.crop, name: name) { await update($0 * 0.95) }
+            }
+            try await live.addToPhotos(progress: update)
+            self.exportNotice = .photos
+        }
+    }
+
+    func openPhotos() {
+        guard let photos = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Photos"),
+              NSWorkspace.shared.open(photos) else {
+            problem = "请在 Mac 上打开「照片」查看刚存入的实况。"
+            return
         }
     }
 
@@ -495,9 +563,11 @@ final class Studio: ObservableObject {
                 }
                 do {
                     if liveToPhotos && job.format == .livePhoto {
-                        try await LivePhotoWriter.saveToPhotos(clip: clip, range: job.range, playhead: job.selection.playhead,
-                                                              crop: job.selection.crop, name: job.filename,
-                                                              progress: jobProgress)
+                        let live = try await LivePhotoWriter.prepare(clip: clip, range: job.range,
+                            options: job.selection.live, crop: job.selection.crop, name: job.filename) {
+                            await jobProgress($0 * 0.95)
+                        }
+                        try await live.addToPhotos(progress: jobProgress)
                     } else if let folder, let staging {
                         let ext = job.format.fileExtension
                         let target = ext.map { staging.appendingPathComponent(job.id.uuidString).appendingPathExtension($0) }
@@ -512,7 +582,7 @@ final class Studio: ObservableObject {
                     }
                     self.queuedExports.removeAll { $0.id == job.id }
                     completed += 1
-                    self.exportNotice = "已导出 \(completed) 段"
+                    self.exportNotice = .saved("已导出 \(completed) 段")
                 } catch {
                     try Task.checkCancellation()
                     failures.append("\(job.filename) · \(error.localizedDescription)")
@@ -547,7 +617,7 @@ final class Studio: ObservableObject {
         runExport(.exporting(.gif), failureMessage: "GIF 保存失败。") { _ in
             try await gif.save(to: url, preserving: source)
             self.recentFile = url
-            self.exportNotice = "已保存 GIF"
+            self.exportNotice = .saved("已保存 GIF")
         }
     }
 
@@ -563,7 +633,7 @@ final class Studio: ObservableObject {
             try await VideoWriter.write(clip: clip, range: selection.range, crop: selection.crop,
                                        to: url, progress: progress)
             self.recentFile = url
-            self.exportNotice = "已保存 MP4"
+            self.exportNotice = .saved("已保存 MP4")
         }
     }
 
@@ -614,8 +684,9 @@ final class Studio: ObservableObject {
             try await VideoWriter.write(clip: clip, range: selection.range, crop: selection.crop, to: url, progress: progress)
             return url
         case .livePhoto:
-            return try await LivePhotoWriter.write(clip: clip, range: selection.range, playhead: selection.playhead,
-                                                   crop: selection.crop, in: url, name: name, progress: progress)
+            let live = try await LivePhotoWriter.prepare(clip: clip, range: selection.range, options: selection.live,
+                                                         crop: selection.crop, name: name, progress: progress)
+            return try await live.save(in: url)
         }
     }
 
@@ -641,7 +712,7 @@ final class Studio: ObservableObject {
         let saver = NSSavePanel()
         saver.title = format == .gif ? "保存 GIF" : "保存剪辑视频"
         saver.allowedContentTypes = [format == .gif ? .gif : .mpeg4Movie]
-        saver.nameFieldStringValue = name + (format == .gif ? ".gif" : "-剪辑.mp4")
+        saver.nameFieldStringValue = exportFileStem(name) + (format == .gif ? ".gif" : "-剪辑.mp4")
         return runExportPanel(saver)
     }
 
@@ -650,8 +721,9 @@ final class Studio: ObservableObject {
         picker.title = title
         picker.prompt = "导出到这里"
         picker.message = message
-        picker.canChooseDirectories = true
         picker.canChooseFiles = false
+        picker.canChooseDirectories = true
+        picker.allowedContentTypes = [.folder]
         return runExportPanel(picker)
     }
 
@@ -702,7 +774,7 @@ final class Studio: ObservableObject {
     func captureScreenshot() { selectRegion(recording: false) }
 
     private func selectRegion(recording: Bool) {
-        guard activity == .idle, previewedGIF == nil,
+        guard activity == .idle, !showingExportPreview,
               !recording || confirmReplacingSource(buttonTitle: "开始录屏") else { return }
         pause()
         activity = .selecting
@@ -767,7 +839,7 @@ final class Studio: ObservableObject {
                 guard recordingID == id else { return }
                 recording = newRecording
                 try await newRecording.stream.startCapture()
-                if finishingRecordings[id] != nil { try? await newRecording.stop() }
+                if recordingID != id { try? await newRecording.stop() }
             } catch {
                 failCapture(id: id, message: "无法开始录屏。\n\(error.localizedDescription)", awaitingOutput: false)
             }

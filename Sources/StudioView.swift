@@ -47,10 +47,10 @@ struct KuangYingApp: App {
                 Button("导出视频（MP4）…", action: studio.exportVideo)
                     .keyboardShortcut("e", modifiers: [.command, .shift])
                     .disabled(!studio.canExportVideo)
-                Button("导出 Live Photo…", action: studio.exportLivePhoto)
+                Button("预览并导出 Live Photo…", action: studio.previewLivePhoto)
                     .keyboardShortcut("e", modifiers: [.option, .command])
                     .disabled(!studio.canExportVideo)
-                Button("将 Live Photo 存入照片", action: studio.saveLiveToPhotos)
+                Button("将 Live Photo 存入照片") { studio.saveLiveToPhotos() }
                     .disabled(!studio.canExportVideo)
             }
             CommandMenu("时间轴") {
@@ -157,6 +157,10 @@ struct StudioView: View {
             GIFPreviewSheet(gif: gif, save: { studio.saveGIFPreview(gif) },
                             saveVideo: studio.clip?.gif == nil ? { studio.exportVideoFromGIFPreview(gif) } : nil)
         }
+        .sheet(item: $studio.previewedLive) { live in
+            LivePhotoPreviewSheet(live: live, save: { studio.saveLivePreview(live) },
+                                  saveToPhotos: { studio.saveLiveToPhotos(live) })
+        }
         .alert("框影 GIF", isPresented: Binding(
             get: { studio.problem != nil },
             set: { if !$0 { studio.problem = nil } }
@@ -255,7 +259,13 @@ struct StudioView: View {
                 .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .trailing)))
             }
             if let notice = studio.exportNotice {
-                Label(notice, systemImage: "checkmark.circle")
+                if notice == .photos {
+                    Button(action: studio.openPhotos) {
+                        Label("打开照片", systemImage: "photo.on.rectangle")
+                    }
+                    .help("已存入照片。在「照片」中选中实况后，可通过分享菜单隔空投送到 iPhone")
+                }
+                Label(notice.text, systemImage: "checkmark.circle")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -506,7 +516,8 @@ struct StudioView: View {
                         ExportSizeEstimate(studio: studio, clip: clip, range: timeline.range, crop: studio.crop,
                                            format: .video, active: studio.canEdit)
                         ExportSizeEstimate(studio: studio, clip: clip, range: timeline.range, crop: studio.crop,
-                                           format: .live(playhead: studio.position), active: studio.canEdit && !studio.playing)
+                                           format: .live(studio.liveOptions),
+                                           active: studio.canEdit && (!studio.playing || studio.liveCover != nil))
                     }
                 }
                 .font(.callout)
@@ -530,18 +541,7 @@ struct StudioView: View {
                         .buttonBorderShape(.capsule)
                         .help("导出选段为 MP4（⌘⇧E）")
                         .disabled(!studio.canEdit)
-                        Menu {
-                            Button("保存 JPG 和 MOV…", action: studio.exportLivePhoto)
-                            Button("存入照片", action: studio.saveLiveToPhotos)
-                        } label: {
-                            Label("导出 Live", systemImage: "livephoto")
-                        } primaryAction: {
-                            studio.exportLivePhoto()
-                        }
-                        .menuStyle(.borderedButton)
-                        .buttonBorderShape(.capsule)
-                        .help("导出最长 3 秒的 Live Photo，也可从菜单存入照片")
-                        .disabled(!studio.canEdit)
+                        liveExportMenu
                     }
                     if !studio.gifSizeMode.isWeChatPreset {
                         Button(action: studio.previewGIF) {
@@ -567,6 +567,34 @@ struct StudioView: View {
         .padding(.horizontal, 20)
         .padding(.top, 12)
         .padding(.bottom, 16)
+    }
+
+    private var liveExportMenu: some View {
+        Menu {
+            Button("设为封面", action: studio.setLiveCover)
+                .disabled(!studio.canSetLiveCover)
+                .help("把播放头停在选段内，用当前画面作为实况封面")
+            if let time = studio.liveCover {
+                Button("清除封面（\(timeLabel(time))）", action: studio.clearLiveCover)
+            }
+            Picker("实况声音", selection: $studio.liveIncludesSound) {
+                Text("保留原声").tag(true)
+                Text("静音").tag(false)
+            }
+            .pickerStyle(.inline)
+            Divider()
+            Button("保存 JPG 和 MOV…", action: studio.exportLivePhoto)
+            Button("存入照片") { studio.saveLiveToPhotos() }
+        } label: {
+            Label("导出 Live", systemImage: studio.liveCover == nil ? "livephoto" : "lock")
+        } primaryAction: {
+            studio.previewLivePhoto()
+        }
+        .menuStyle(.borderedButton)
+        .buttonBorderShape(.capsule)
+        .help(studio.liveCover.map { "已选封面 \(timeLabel($0))。点击预览实况，打开菜单可更换封面或设置声音。" }
+              ?? "点击预览实况，打开菜单可指定封面或设置声音")
+        .disabled(!studio.canExportVideo)
     }
 
     private var exportQueueButtons: some View {
@@ -756,6 +784,7 @@ struct StudioView: View {
     private var exportProgressLabel: String? {
         switch studio.activity {
         case .preparingGIF: "正在生成 GIF…"
+        case .preparingLive: "正在生成实况…"
         case .savingToPhotos: "正在存入照片…"
         case .exportingQueue: "正在批量导出…"
         case .exporting(let format): "正在导出\(format.rawValue)…"
@@ -1001,7 +1030,7 @@ private struct ExportSizeEstimate: View {
     enum Format: Hashable {
         case gif(fps: Int, width: Int, compression: GIFCompression, caption: GIFCaption?, playback: GIFPlayback)
         case video
-        case live(playhead: Double)
+        case live(LivePhotoWriter.Options)
 
         var name: String {
             switch self {
@@ -1015,7 +1044,7 @@ private struct ExportSizeEstimate: View {
             switch self {
             case .gif: "按当前 GIF 设置试编码。长选段按连续画面分段试算。"
             case .video: "按实际 MP4 设置试编码。超过 12 秒时对选段抽样。"
-            case .live: "包含封面 JPG 和动态 MOV。移动播放头后会更新，播放期间暂停估算。"
+            case .live: "包含封面 JPG 和动态 MOV。按选择的封面与声音设置估算。"
             }
         }
 
@@ -1097,14 +1126,14 @@ private struct ExportSizeEstimate: View {
             return try await studio.shortVideoForEstimate(clip: clip, range: range, crop: crop).bytes
         case .video:
             return try await VideoWriter.estimateSize(clip: clip, range: range, crop: crop)
-        case .live(let playhead):
+        case .live(let options):
             let video = sharesVideo ? try await studio.shortVideoForEstimate(clip: clip, range: range, crop: crop) : nil
-            return try await LivePhotoWriter.estimateSize(clip: clip, range: range, playhead: playhead, crop: crop, using: video)
+            return try await LivePhotoWriter.estimateSize(clip: clip, range: range, options: options, crop: crop, using: video)
         }
     }
 }
 
-private struct VideoPreview: NSViewRepresentable {
+struct VideoPreview: NSViewRepresentable {
     let player: AVPlayer
 
     func makeNSView(context: Context) -> AVPlayerView {

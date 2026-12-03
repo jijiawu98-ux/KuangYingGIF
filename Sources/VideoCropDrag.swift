@@ -4,6 +4,7 @@ enum CropRatio: String, CaseIterable, Hashable, Sendable {
     case free = "自由"
     case square = "1:1"
     case landscape = "16:9"
+    case photo = "3:4"
     case portrait = "9:16"
 
     private var units: CGSize? {
@@ -11,6 +12,7 @@ enum CropRatio: String, CaseIterable, Hashable, Sendable {
         case .free: nil
         case .square: CGSize(width: 1, height: 1)
         case .landscape: CGSize(width: 16, height: 9)
+        case .photo: CGSize(width: 3, height: 4)
         case .portrait: CGSize(width: 9, height: 16)
         }
     }

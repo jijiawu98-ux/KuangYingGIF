@@ -7,41 +7,77 @@ enum LivePhotoWriter {
     static let maximumMotionDuration = 3.0
     private static let stillImageTime = AVMetadataIdentifier(rawValue: "mdta/com.apple.quicktime.still-image-time")
 
-    static func estimateSize(
-        clip: Clip, range: ClosedRange<Double>, playhead: Double, crop: VideoCrop?, using video: VideoWriter.Estimate? = nil
-    ) async throws -> Int {
-        try Task.checkCancellation()
-        let fileManager = FileManager.default
-        let temporary = fileManager.temporaryDirectory
-            .appendingPathComponent("KuangYing-live-estimate-\(UUID().uuidString)", isDirectory: true)
-        try fileManager.createDirectory(at: temporary, withIntermediateDirectories: false)
-        defer { try? fileManager.removeItem(at: temporary) }
-        let pair: URL
-        if let video {
-            // Keep the temporary MP4 alive if the selection changes during this estimate.
-            defer { withExtendedLifetime(video) {} }
-            let offset = coverTime(in: range, playhead: playhead) - range.lowerBound
-            try await writePair(from: video.url, coverOffset: offset, in: temporary, basename: "estimate-Live") { _ in }
-            pair = temporary
-        } else {
-            pair = try await write(clip: clip, range: range, playhead: playhead, crop: crop,
-                                   in: temporary, name: "estimate") { _ in }
-        }
-        let files = try fileManager.contentsOfDirectory(at: pair, includingPropertiesForKeys: nil)
-        try Task.checkCancellation()
-        return try files.reduce(0) { try $0 + exportFileSize($1) }
+    struct Options: Hashable, Sendable {
+        let coverTime: Double
+        var includeSound = true
     }
 
-    static func write(
-        clip: Clip, range: ClosedRange<Double>, playhead: Double, crop: VideoCrop?,
-        in directory: URL, name: String, progress: @escaping @Sendable (Double) async -> Void
-    ) async throws -> URL {
+    final class Prepared: Identifiable, Sendable {
+        let coverURL: URL
+        let motionURL: URL
+        let size: CGSize
+        let duration: Double
+        let bytes: Int
+        let hasSound: Bool
+
+        private let workspace: URL
+        private let pair: URL
+
+        fileprivate init(workspace: URL, pair: URL, coverURL: URL, motionURL: URL, size: CGSize,
+                         duration: Double, bytes: Int, hasSound: Bool) {
+            self.workspace = workspace
+            self.pair = pair
+            self.coverURL = coverURL
+            self.motionURL = motionURL
+            self.size = size
+            self.duration = duration
+            self.bytes = bytes
+            self.hasSound = hasSound
+        }
+
+        deinit { try? FileManager.default.removeItem(at: workspace) }
+
+        func save(in directory: URL) async throws -> URL {
+            try Task.checkCancellation()
+            let files = FileManager.default
+            let staging = directory.appendingPathComponent(".kuangying-live-\(UUID())", isDirectory: true)
+            defer { try? files.removeItem(at: staging) }
+            try files.copyItem(at: pair, to: staging)
+            return try moveExportToAvailableName(staging, in: directory, basename: pair.lastPathComponent)
+        }
+
+        func addToPhotos(progress: @escaping @Sendable (Double) async -> Void) async throws {
+            try Task.checkCancellation()
+            var status = PHPhotoLibrary.authorizationStatus(for: .addOnly)
+            if status == .notDetermined {
+                status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+            }
+            try Task.checkCancellation()
+            guard status == .authorized || status == .limited else {
+                throw MediaProblem(message: "请在「系统设置 → 隐私与安全性 → 照片」允许框影 GIF 添加照片，或选择导出为文件。")
+            }
+
+            await progress(0.97)
+            try Task.checkCancellation()
+            try await PHPhotoLibrary.shared().performChanges {
+                let asset = PHAssetCreationRequest.forAsset()
+                asset.addResource(with: .photo, fileURL: self.coverURL, options: nil)
+                asset.addResource(with: .pairedVideo, fileURL: self.motionURL, options: nil)
+            }
+            await progress(1)
+        }
+    }
+
+    static func prepare(
+        clip: Clip, range: ClosedRange<Double>, options: Options, crop: VideoCrop?, name: String,
+        using video: VideoWriter.Estimate? = nil, progress: @escaping @Sendable (Double) async -> Void
+    ) async throws -> Prepared {
         try Task.checkCancellation()
         let selectionLength = range.upperBound - range.lowerBound
-        guard selectionLength > 0, range.lowerBound >= 0, range.upperBound <= clip.duration else {
+        guard clip.gif == nil, selectionLength > 0, range.lowerBound >= 0, range.upperBound <= clip.duration else {
             throw MediaProblem(message: "请选择有效的 Live Photo 片段。")
         }
-        let cover = coverTime(in: range, playhead: playhead)
+        let cover = range.contains(options.coverTime) ? options.coverTime : range.lowerBound + selectionLength / 2
         var selection = range
         if selectionLength > maximumMotionDuration {
             let length = maximumMotionDuration
@@ -49,68 +85,52 @@ enum LivePhotoWriter {
             selection = start...min(range.upperBound, start + length)
         }
 
-        let fileManager = FileManager.default
-        let staging = directory.appendingPathComponent(".kuangying-live-\(UUID().uuidString)", isDirectory: true)
-        try fileManager.createDirectory(at: staging, withIntermediateDirectories: false)
-        defer { try? fileManager.removeItem(at: staging) }
-        let trimmed = staging.appendingPathComponent("trim.mp4")
-        try await VideoWriter.write(clip: clip, range: selection, crop: crop, to: trimmed) { value in
-            await progress(value * 0.8)
+        let files = FileManager.default
+        let workspace = files.temporaryDirectory.appendingPathComponent("KuangYing-live-\(UUID())", isDirectory: true)
+        try files.createDirectory(at: workspace, withIntermediateDirectories: false)
+        var retained = false
+        defer {
+            if !retained { try? files.removeItem(at: workspace) }
+            withExtendedLifetime(video) {}
         }
 
-        let pair = staging.appendingPathComponent("pair", isDirectory: true)
-        try fileManager.createDirectory(at: pair, withIntermediateDirectories: false)
-        let basename = name + "-Live"
-        try await writePair(from: trimmed, coverOffset: cover - selection.lowerBound,
-                            in: pair, basename: basename, progress: progress)
-
-        return try moveExportToAvailableName(pair, in: directory, basename: basename)
-    }
-
-    static func saveToPhotos(
-        clip: Clip, range: ClosedRange<Double>, playhead: Double, crop: VideoCrop?,
-        name: String, progress: @escaping @Sendable (Double) async -> Void
-    ) async throws {
+        let trimmed: URL
+        if let video, selection == range {
+            trimmed = video.url
+        } else {
+            trimmed = workspace.appendingPathComponent("trim.mp4")
+            try await VideoWriter.write(clip: clip, range: selection, crop: crop, to: trimmed) { value in
+                await progress(value * 0.8)
+            }
+        }
+        let basename = exportFileStem(name) + "-Live"
+        let pair = workspace.appendingPathComponent(basename, isDirectory: true)
+        try files.createDirectory(at: pair, withIntermediateDirectories: false)
+        let coverURL = pair.appendingPathComponent(basename + ".jpg")
+        let motionURL = pair.appendingPathComponent(basename + ".mov")
+        let info = try await writePair(from: trimmed, coverOffset: cover - selection.lowerBound,
+                                       includeSound: options.includeSound, cover: coverURL, motion: motionURL,
+                                       progress: progress)
         try Task.checkCancellation()
-        var status = PHPhotoLibrary.authorizationStatus(for: .addOnly)
-        if status == .notDetermined {
-            status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
-        }
-        try Task.checkCancellation()
-        guard status == .authorized || status == .limited else {
-            throw MediaProblem(message: "请在「系统设置 → 隐私与安全性 → 照片」允许框影 GIF 添加照片，或选择导出为文件。")
-        }
-
-        let fileManager = FileManager.default
-        let temporary = fileManager.temporaryDirectory
-            .appendingPathComponent("KuangYing-live-photos-\(UUID())", isDirectory: true)
-        try fileManager.createDirectory(at: temporary, withIntermediateDirectories: false)
-        defer { try? fileManager.removeItem(at: temporary) }
-        let pair = try await write(clip: clip, range: range, playhead: playhead, crop: crop,
-                                   in: temporary, name: name) { value in
-            await progress(value * 0.95)
-        }
-        let basename = name + "-Live"
-        let cover = pair.appendingPathComponent(basename + ".jpg")
-        let motion = pair.appendingPathComponent(basename + ".mov")
-        await progress(0.97)
-        try Task.checkCancellation()
-        try await PHPhotoLibrary.shared().performChanges {
-            let asset = PHAssetCreationRequest.forAsset()
-            asset.addResource(with: .photo, fileURL: cover, options: nil)
-            asset.addResource(with: .pairedVideo, fileURL: motion, options: nil)
-        }
+        let bytes = try exportFileSize(coverURL) + exportFileSize(motionURL)
+        if trimmed.deletingLastPathComponent() == workspace { try? files.removeItem(at: trimmed) }
         await progress(1)
+        try Task.checkCancellation()
+        retained = true
+        return Prepared(workspace: workspace, pair: pair, coverURL: coverURL, motionURL: motionURL,
+                        size: info.size, duration: info.duration, bytes: bytes, hasSound: info.hasSound)
     }
 
-    private static func coverTime(in range: ClosedRange<Double>, playhead: Double) -> Double {
-        range.contains(playhead) ? playhead : range.lowerBound + (range.upperBound - range.lowerBound) / 2
+    static func estimateSize(
+        clip: Clip, range: ClosedRange<Double>, options: Options, crop: VideoCrop?, using video: VideoWriter.Estimate? = nil
+    ) async throws -> Int {
+        try await prepare(clip: clip, range: range, options: options, crop: crop, name: "estimate", using: video) { _ in }.bytes
     }
 
     private static func writePair(
-        from trimmed: URL, coverOffset: Double, in directory: URL, basename: String,
+        from trimmed: URL, coverOffset: Double, includeSound: Bool, cover: URL, motion: URL,
         progress: @Sendable (Double) async -> Void
-    ) async throws {
+    ) async throws -> (size: CGSize, duration: Double, hasSound: Bool) {
         try Task.checkCancellation()
         let rendered = try await Clip.load(trimmed)
         let tick = CMTime(value: 1, timescale: mediaTimescale)
@@ -123,10 +143,11 @@ enum LivePhotoWriter {
         let markerRange = CMTimeRange(start: markerStart, duration: markerDuration)
         let identifier = UUID().uuidString
 
-        try writeCover(image, identifier: identifier, to: directory.appendingPathComponent(basename + ".jpg"))
+        try writeCover(image, identifier: identifier, to: cover)
         await progress(0.85)
-        try await writeMotion(from: trimmed, to: directory.appendingPathComponent(basename + ".mov"),
-                              identifier: identifier, markerRange: markerRange, endTime: endTime)
+        let hasSound = try await writeMotion(from: trimmed, to: motion, includeSound: includeSound,
+                                             identifier: identifier, markerRange: markerRange, endTime: endTime)
+        return (CGSize(width: image.width, height: image.height), rendered.duration, hasSound)
     }
 
     private static func writeCover(_ image: CGImage, identifier: String, to url: URL) throws {
@@ -143,8 +164,8 @@ enum LivePhotoWriter {
     }
 
     private static func writeMotion(
-        from source: URL, to output: URL, identifier: String, markerRange: CMTimeRange, endTime: CMTime
-    ) async throws {
+        from source: URL, to output: URL, includeSound: Bool, identifier: String, markerRange: CMTimeRange, endTime: CMTime
+    ) async throws -> Bool {
         let asset = AVURLAsset(url: source)
         let reader = try AVAssetReader(asset: asset)
         let writer = try AVAssetWriter(outputURL: output, fileType: .mov)
@@ -157,7 +178,7 @@ enum LivePhotoWriter {
         guard let video = try await asset.loadTracks(withMediaType: .video).first else {
             throw MediaProblem(message: "剪辑里没有可用于 Live Photo 的画面。")
         }
-        let audio = try await asset.loadTracks(withMediaType: .audio)
+        let audio = includeSound ? try await asset.loadTracks(withMediaType: .audio) : []
         var tracks: [(input: AVAssetWriterInput, output: AVAssetReaderTrackOutput)] = []
         for track in [video] + audio {
             let format = try await track.load(.formatDescriptions).first
@@ -230,5 +251,6 @@ enum LivePhotoWriter {
         writer.endSession(atSourceTime: endTime)
         await writer.finishWriting()
         guard writer.status == .completed else { throw writer.error ?? failure }
+        return !audio.isEmpty
     }
 }

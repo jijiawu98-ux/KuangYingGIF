@@ -261,7 +261,7 @@ enum GIFWriter {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         var keepFile = false
         defer { if !keepFile { try? FileManager.default.removeItem(at: directory) } }
-        let output = directory.appendingPathComponent(name.isEmpty ? "动图" : name).appendingPathExtension("gif")
+        let output = directory.appendingPathComponent(exportFileStem(name, fallback: "动图")).appendingPathExtension("gif")
         let size: CGSize
         switch settings {
         case .manual(let fps, let width, let compression):
@@ -823,6 +823,18 @@ func exportFileSize(_ url: URL) throws -> Int {
     return bytes
 }
 
+func exportFileStem(_ name: String, fallback: String = "片段") -> String {
+    let separators = CharacterSet(charactersIn: "/:").union(.controlCharacters)
+    let cleaned = name.components(separatedBy: separators).joined(separator: "-")
+        .trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
+    var bytes = 0
+    let prefix = cleaned.unicodeScalars.prefix { scalar in
+        bytes += String(scalar).utf8.count
+        return bytes <= 220
+    }
+    return prefix.isEmpty ? fallback : String(prefix)
+}
+
 func moveExportToAvailableName(_ source: URL, in directory: URL, basename: String, fileExtension: String? = nil) throws -> URL {
     var suffix = 1
     while true {
@@ -830,13 +842,34 @@ func moveExportToAvailableName(_ source: URL, in directory: URL, basename: Strin
         let name = suffix == 1 ? basename : "\(basename)-\(suffix)"
         let component = directory.appendingPathComponent(name, isDirectory: fileExtension == nil)
         let target = fileExtension.map { component.appendingPathExtension($0) } ?? component
-        do {
-            try FileManager.default.moveItem(at: source, to: target)
-            return target
-        } catch let error as CocoaError where error.code == .fileWriteFileExists {
-            suffix += 1
+        // All callers stage in the destination directory. Claim the name and move in one operation.
+        let failure = source.withUnsafeFileSystemRepresentation { from in
+            target.withUnsafeFileSystemRepresentation { to in
+                guard let from, let to else { return EINVAL }
+                if Darwin.renamex_np(from, to, UInt32(RENAME_EXCL)) == 0 { return 0 }
+                let code = errno
+                return code == ENOTSUP ? moveWithReservedName(from, to, directory: fileExtension == nil) : code
+            }
         }
+        if failure == 0 { return target }
+        guard failure == EEXIST else { throw POSIXError(POSIXErrorCode(rawValue: failure) ?? .EIO) }
+        suffix += 1
     }
+}
+
+private func moveWithReservedName(_ source: UnsafePointer<CChar>, _ target: UnsafePointer<CChar>, directory: Bool) -> Int32 {
+    // Some removable and network volumes lack RENAME_EXCL. Reserve an empty destination there.
+    if directory {
+        guard Darwin.mkdir(target, 0o700) == 0 else { return errno }
+    } else {
+        let descriptor = Darwin.open(target, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+        guard descriptor >= 0 else { return errno }
+        Darwin.close(descriptor)
+    }
+    if Darwin.rename(source, target) == 0 { return 0 }
+    let code = errno
+    if directory { Darwin.rmdir(target) } else { Darwin.unlink(target) }
+    return code == EEXIST ? EIO : code
 }
 
 private func protectOriginal(_ input: URL, from output: URL) throws {

@@ -119,6 +119,20 @@ struct TimelineView: View {
                     .offset(x: cursor - 0.75)
                     .shadow(color: .black.opacity(0.8), radius: 2)
             }
+            if let time = studio.liveCover {
+                let x = xPosition(time, width: width)
+                if (0...width).contains(x) {
+                    Image(systemName: "photo.fill")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.black)
+                        .padding(3)
+                        .background(selectionColor, in: RoundedRectangle(cornerRadius: 3))
+                        .position(x: min(width - 9, max(9, x)), y: 10)
+                        .allowsHitTesting(false)
+                        .accessibilityLabel("实况封面")
+                        .accessibilityValue(timeLabel(time))
+                }
+            }
         }
         .frame(width: width, height: 54)
         .clipShape(RoundedRectangle(cornerRadius: 6))
